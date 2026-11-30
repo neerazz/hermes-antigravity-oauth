@@ -2,11 +2,14 @@
 
 Sign-in is delegated to the official Antigravity CLI (``agy``): ``hermes auth add antigravity-oauth``
 runs agy's own Google OAuth flow, and inference streams through ``agy`` using that session. The plugin
-never reads, copies, or transmits the OAuth token.
+never reads, copies, or transmits the OAuth token; the only fields it parses are the token file's
+non-secret account claims, hashed in-process for Hermes' model-catalog cache key.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -86,6 +89,32 @@ class AntigravityOAuthProfile(ProviderProfile):
         except ImportError:
             from auth import probe
         return probe()
+
+    def catalog_account_identity(self) -> str:
+        """Hashed identity of the account ``agy models`` would answer for, for Hermes' catalog cache key.
+
+        Reads only the token file's non-secret ``auth_method`` / ``id_token_email`` claims — never
+        ``token`` — and hashes them here, so the address never leaves this method, is never logged and
+        never reaches disk. A routine refresh rewrites ``token`` and keeps both claims, so the cached
+        catalog survives it; another account changes the claims and re-keys the catalog.
+        """
+        try:
+            from .process import resolve_real_token_path
+        except ImportError:  # flat source tree under test
+            from process import resolve_real_token_path
+        path = resolve_real_token_path()  # the plugin's own path precedence, not copied into core
+        if path is None:
+            return "missing"
+        try:
+            claims = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "unreadable"
+        if not isinstance(claims, dict):
+            return "unreadable"
+        email = str(claims.get("id_token_email") or "").strip().lower()
+        method = str(claims.get("auth_method") or "").strip().lower()
+        return hashlib.blake2b(f"{method}|{email}".encode("utf-8", errors="replace"),
+                               digest_size=8).hexdigest()
 
     def supported_reasoning_efforts(
         self, model: str | None

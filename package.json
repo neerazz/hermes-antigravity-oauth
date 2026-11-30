@@ -1,6 +1,6 @@
 {
   "name": "hermes-antigravity-oauth",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One-command Google Antigravity sign-in for Hermes Agent: installs the antigravity-oauth provider plugin and runs the official agy OAuth flow.",
   "bin": {
     "hermes-antigravity-oauth": "bin/cli.js"

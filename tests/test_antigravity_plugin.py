@@ -926,6 +926,50 @@ class AntigravityPluginTests(unittest.TestCase):
             chunks = list(stream)
             mock_term.assert_called_once_with(mock_proc)
 
+    def test_agy_rejected_native_write_file_logs_why_it_was_neutralized(self):
+        """The 2026-11-30 production shape: agy drops ``parameters`` when its own
+        schema rejects the model's Hermes-shaped arguments. The neutralization log
+        must name that reason instead of leaving the 21 lost write_file turns
+        unexplained."""
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = AntigravityClient(cwd=tmp_dir.name)
+        self.addCleanup(client.close)
+        secret = "CANARY-4f8c21"
+        fake_events = [
+            json.dumps({"event": "init", "conversation_id": "test-rejected-conv"}),
+            # Live-verified shape: no "parameters" key at all, then a state=ERROR step
+            # carrying agy's schema complaint (which must never reach the log).
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 2, "state": "ACTIVE", "step_type": "tool",
+                "tool_name": "write_file", "tool_info": {"name": "write_file"}}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 2, "state": "ERROR", "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file",
+                              "error": {"message": f"invalid arguments: {secret}"}}}}),
+        ]
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None
+        mock_proc.stdout.readline.side_effect = [f"{line}\n" for line in fake_events] + [""]
+        mock_proc.stdin = MagicMock()
+        tools = [{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}}]
+
+        with patch("subprocess.Popen", return_value=mock_proc), \
+                patch.object(client, "_terminate_process"), \
+                patch("stream.logger.warning") as warn:
+            chunks = list(client.chat.completions.create(
+                model="gemini-3.8-flash", tools=tools,
+                messages=[{"role": "user", "content": "hi"}], stream=True))
+        fmt, *args = warn.call_args[0]
+        rendered = fmt % tuple(args)
+        self.assertEqual(args[0], "write_file")
+        self.assertEqual(args[1], "missing_parameters")
+        self.assertIn("neutralizing to prevent host execution", rendered)
+        self.assertNotIn(secret, rendered)
+        calls = [tc for ch in chunks for tc in (ch.choices[0].delta.tool_calls or [])]
+        self.assertEqual(calls, [], "nothing is re-issued when agy sent no arguments")
+
     def test_native_tool_neutralization_oneshot_nonzero_exit_is_empty_completion(self):
         """Oneshot branch: neutralization must not surface a killed process' exit code.
 

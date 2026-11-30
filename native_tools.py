@@ -27,6 +27,69 @@ def _pick(params: dict[str, Any], *names: str) -> Any:
     return None
 
 
+# agy spells step parameters in its own PascalCase schema even when the model was
+# calling a *Hermes* tool by its own name (live-verified 2026-11-30: a native
+# `read_file` step carries {"Path", "StartLine", "EndLine"}, a native `write_file`
+# step carries {"Path", ...}). Re-issuing those keys verbatim makes every Hermes
+# tool reject the call ("write_file: missing required field 'path'", warning
+# "Path: not a parameter of write_file"), so the pass-through branch renames them
+# to the Hermes spelling and drops agy-only keys. Keys match case-insensitively;
+# a value of None means "drop this key".
+_AGY_ARG_ALIASES: dict[str, dict[str, str | None]] = {
+    "read_file": {"path": "path", "startline": "offset", "offset": "offset",
+                  "endline": None, "byteoffset": None},
+    "write_file": {"path": "path", "content": "content", "overwrite": None},
+    "terminal": {"commandline": "command", "command": "command", "cmd": "command",
+                 "cwd": "workdir", "workingdirectory": "workdir", "workdir": "workdir"},
+    "search_files": {"query": "pattern", "pattern": "pattern", "searchpath": "path",
+                     "directory": "path", "searchdirectory": "path",
+                     "directorypath": "path", "path": "path", "numresults": "limit"},
+    "web_search": {"query": "query", "domain": None},
+    "web_extract": {"url": "urls", "urls": "urls"},
+    "execute_code": {"code": "code"},
+}
+
+# agy-only keys (display/approval metadata) that no Hermes tool accepts.
+_AGY_DROP_KEYS = frozenset({"waitmsbeforeasync", "safetoautorun", "blocking", "overwrite",
+                            "toolsummary"})
+
+
+def _hermes_args(hermes_name: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Rename an agy-shaped parameter dict to the Hermes spelling for that tool.
+
+    Unknown keys are kept unchanged: Hermes ignores extras with a warning, whereas
+    silently dropping a value the model did send would lose information. Only keys
+    that cannot be represented by the Hermes tool (agy's display-only extras like
+    ``Overwrite``/``WaitMsBeforeAsync``) are dropped.
+    """
+    aliases = _AGY_ARG_ALIASES.get(hermes_name)
+    out: dict[str, Any] = {}
+    for key, value in params.items():
+        lowered = str(key).lower()
+        # Only a tool whose agy shape we know has agy-only keys to drop; for any other
+        # Hermes tool a same-named key may be a real parameter, so it is kept.
+        if aliases is not None and lowered in _AGY_DROP_KEYS:
+            continue
+        target = aliases.get(lowered, key) if aliases else key
+        if target is None:
+            continue
+        if target == "urls" and isinstance(value, str):
+            value = [value]
+        out[target] = value
+    return out
+
+
+def _renamed_keys(hermes_name: str, params: dict[str, Any]) -> list[str]:
+    """``agy_key->hermes_key`` pairs for the keys the alias table actually renamed."""
+    aliases = _AGY_ARG_ALIASES.get(hermes_name) or {}
+    renamed = []
+    for key in params:
+        target = aliases.get(str(key).lower(), key)
+        if target is not None and target != key:
+            renamed.append(f"{key}->{target}")
+    return sorted(renamed)
+
+
 def _terminal(p: dict[str, Any]) -> dict[str, Any] | None:
     cmd = _pick(p, "CommandLine", "command", "cmd")
     if not cmd:
@@ -166,27 +229,96 @@ def restore_truncated(params: dict[str, Any], native: str, conversation_id: str,
         time.sleep(0.1)
 
 
+# Refusal reasons reported through translate(..., diag=...). They name the exact guard that
+# refused, so a neutralization log line explains itself without dumping parameter values.
+REASON_OK = "ok"
+REASON_NO_TOOL_NAME = "no_tool_name"
+REASON_MAPPED_TOOL_NOT_AVAILABLE = "mapped_tool_not_available"
+REASON_TOOL_NOT_AVAILABLE = "tool_not_available"
+REASON_MISSING_PARAMETERS = "missing_parameters"
+REASON_TRUNCATED_UNRESOLVED = "truncated_unresolved"
+REASON_MAPPER_REJECTED_ARGS = "mapper_rejected_args"
+
+
 def translate(step: dict[str, Any], available: set[str], index: int,
-              resolve: Callable[[dict[str, Any], str], dict[str, Any] | None] | None = None) -> SimpleNamespace | None:
-    """Return a Hermes tool-call delta for an agy native tool step, or None if it cannot be mapped."""
+              resolve: Callable[[dict[str, Any], str], dict[str, Any] | None] | None = None,
+              diag: dict[str, Any] | None = None) -> SimpleNamespace | None:
+    """Return a Hermes tool-call delta for an agy native tool step, or None if it cannot be mapped.
+
+    ``diag`` (optional) is filled with ``reason`` (one of the ``REASON_*`` codes) plus the
+    non-secret facts used to decide: ``tool_name``, ``hermes_name``, ``in_available``,
+    ``param_type`` and ``param_keys``. Parameter *values* are never copied, so the dict is
+    safe to log.
+    """
     native = str(step.get("tool_name") or (step.get("tool_info") or {}).get("name") or "")
+    info = step.get("tool_info")
+    info = info if isinstance(info, dict) else {}
+    params = info.get("parameters")
+
+    def _fail(reason: str, hermes_name: str = "") -> None:
+        if diag is not None:
+            diag.update(reason=reason, tool_name=native, hermes_name=hermes_name,
+                        in_available=native in available,
+                        param_type=type(params).__name__ if params is not None else "missing",
+                        param_keys=sorted(str(k) for k in params)[:24] if isinstance(params, dict) else [])
+
+    if not native:
+        _fail(REASON_NO_TOOL_NAME)
+        return None
     mapping = NATIVE_TO_HERMES.get(native)
-    if not mapping:
+    if mapping is not None:
+        hermes_name, mapper = mapping
+        if hermes_name not in available:
+            _fail(REASON_MAPPED_TOOL_NOT_AVAILABLE, hermes_name)
+            return None
+        if not isinstance(params, dict):
+            _fail(REASON_MISSING_PARAMETERS, hermes_name)
+            return None
+        if truncated_keys(params):
+            # Never hand Hermes a cut command: restore the full text or refuse to translate.
+            params = resolve(params, native) if resolve else None
+            if params is None:
+                _fail(REASON_TRUNCATED_UNRESOLVED, hermes_name)
+                return None
+        args = mapper(params)
+        if args is None:
+            _fail(REASON_MAPPER_REJECTED_ARGS, hermes_name)
+            return None
+        ident = f"agy_{step.get('step_index', index)}_{native}"
+        if diag is not None:
+            diag.update(reason=REASON_OK, tool_name=native, hermes_name=hermes_name,
+                        in_available=True, param_type="dict",
+                        param_keys=sorted(str(k) for k in params)[:24])
+        return SimpleNamespace(index=index, id=ident, type="function",
+                               function=SimpleNamespace(name=hermes_name, arguments=json.dumps(args, ensure_ascii=False)))
+    # Hermes-native name not present in the explicit agy map (e.g. execute_code,
+    # delegate_task, skill_view, or any tool Hermes offered this turn): the model
+    # invoked a Hermes tool by its own name. agy still spells the parameters in its
+    # own PascalCase schema, so they are renamed to the Hermes spelling before being
+    # re-issued; anything it sends for a *known* Hermes tool that stays unrenamed is
+    # left for Hermes to reject with its own corrective message.
+    # Gated on `native in available` so a hallucinated name still fails closed.
+    if native not in available:
+        _fail(REASON_TOOL_NOT_AVAILABLE)
         return None
-    hermes_name, mapper = mapping
-    if hermes_name not in available:
-        return None
-    params = (step.get("tool_info") or {}).get("parameters")
     if not isinstance(params, dict):
+        # agy emits a bare {"name": ...} tool_info when its own schema validation
+        # rejected the model's arguments (live-verified 2026-11-30: a native
+        # write_file step called with Hermes-shaped {"path","content"} arrives with
+        # no "parameters" key at all, followed by a state=ERROR step). Nothing is
+        # left to re-issue, so the step fails closed.
+        _fail(REASON_MISSING_PARAMETERS, native)
         return None
     if truncated_keys(params):
-        # Never hand Hermes a cut command: restore the full text or refuse to translate.
         params = resolve(params, native) if resolve else None
         if params is None:
+            _fail(REASON_TRUNCATED_UNRESOLVED, native)
             return None
-    args = mapper(params)
-    if args is None:
-        return None
+    args = _hermes_args(native, params)
     ident = f"agy_{step.get('step_index', index)}_{native}"
+    if diag is not None:
+        diag.update(reason=REASON_OK, tool_name=native, hermes_name=native, in_available=True,
+                    param_type="dict", param_keys=sorted(str(k) for k in params)[:24],
+                    renamed_keys=_renamed_keys(native, params)[:24])
     return SimpleNamespace(index=index, id=ident, type="function",
-                           function=SimpleNamespace(name=hermes_name, arguments=json.dumps(args, ensure_ascii=False)))
+                           function=SimpleNamespace(name=native, arguments=json.dumps(args, ensure_ascii=False)))

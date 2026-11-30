@@ -697,20 +697,37 @@ class AntigravityStream(Iterator[Any]):
                     if not self.conversation_id:
                         self.conversation_id = step.get("conversation_id", "")
                     if step.get("step_type") == "tool":
+                        diag: dict[str, Any] = {}
                         call = _native_tools.translate(step, self.tool_names, index=0,
-                                                       resolve=self._resolve_truncated) if not has_tool_calls else None
+                                                       resolve=self._resolve_truncated,
+                                                       diag=diag) if not has_tool_calls else None
                         if call is not None:
-                            logger.info("Antigravity native tool '%s' re-issued as Hermes tool '%s'.",
-                                        step.get("tool_name"), call.function.name)
+                            logger.info("Antigravity native tool '%s' re-issued as Hermes tool '%s'%s.",
+                                        step.get("tool_name"), call.function.name,
+                                        f" (renamed params: {', '.join(diag.get('renamed_keys') or [])})"
+                                        if diag.get("renamed_keys") else "")
                             has_tool_calls = True
                             text_buffer = ""
                             yield self._make_chunk(tool_calls=[call])
                             self.close()
                             neutralized_tool_step = True
                             break
+                        # Structured, secret-free diagnostics: the reason translate() refused,
+                        # plus the shape facts behind it. Parameter *values* are never logged
+                        # (they can carry a whole file body or a token), only key names.
                         logger.warning(
-                            "Antigravity attempted native tool invocation '%s'; neutralizing to prevent host execution.",
+                            "Antigravity attempted native tool invocation '%s'; neutralizing to prevent host "
+                            "execution (reason=%s, hermes_name=%s, state=%s, step_index=%s, in_available=%s, "
+                            "param_type=%s, param_keys=%s, has_tool_calls=%s).",
                             step.get("tool_name"),
+                            diag.get("reason") or "tool_call_already_emitted",
+                            diag.get("hermes_name") or "-",
+                            step.get("state") or "-",
+                            step.get("step_index"),
+                            diag.get("in_available"),
+                            diag.get("param_type") or "-",
+                            ",".join(diag.get("param_keys") or []) or "-",
+                            has_tool_calls,
                         )
                         self.close()
                         # Recorded so the post-loop positive-evidence check

@@ -262,5 +262,16 @@ class TruncatedPreviewTests(unittest.TestCase):
         self.assertEqual(full["CommandLine"], self.FULL)
 
 
+class PromptPreambleTests(unittest.TestCase):
+    def test_preamble_forbids_colliding_native_file_tools(self):
+        import prompt
+
+        text = "\n".join(prompt._PROMPT_PREAMBLE)
+        for name in ("write_file", "edit_file", "read_file", "run_command"):
+            self.assertIn(name, text)
+        self.assertIn("<tool_call>", text)
+        self.assertIn("patch", text)
+
+
 if __name__ == "__main__":
     unittest.main()

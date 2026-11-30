@@ -13,13 +13,20 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
+import atexit
 import os
 import tempfile
 
 # Hermetic HERMES_HOME holding only this checkout as an installed plugin, so
 # provider discovery finds the code under test (not a host-installed copy, and
 # not nothing at all on a clean CI runner).
-_HERMES_HOME = tempfile.mkdtemp(prefix='agy_host_test_')
+#
+# Use TemporaryDirectory so cleanup always happens on interpreter exit.
+# Set ANTIGRAVITY_KEEP_TEST_DIRS=1 to suppress cleanup for local debugging.
+_HERMES_HOME_DIR = tempfile.TemporaryDirectory(prefix='agy_host_test_')
+_HERMES_HOME = _HERMES_HOME_DIR.name
+if not os.environ.get('ANTIGRAVITY_KEEP_TEST_DIRS'):
+    atexit.register(_HERMES_HOME_DIR.cleanup)
 os.makedirs(os.path.join(_HERMES_HOME, 'plugins'))
 os.symlink(Path(__file__).resolve().parent.parent, os.path.join(_HERMES_HOME, 'plugins', 'antigravity-oauth'))
 os.environ['HERMES_HOME'] = _HERMES_HOME

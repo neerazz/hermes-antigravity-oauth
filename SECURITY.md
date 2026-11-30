@@ -9,6 +9,7 @@ Include the affected package version or commit, OS, Hermes/agy versions, impact,
 ## Credential and execution boundaries
 - Google's official `agy` CLI owns OAuth sign-in, token refresh, and credential storage. The plugin delegates authentication; it does not implement Google's OAuth flow.
 - The isolated HOME can expose agy credentials through a symlink or hard link. If both fail, the fallback copies the credential file without parsing it. macOS keychains may also be linked. Do not assume credential material is never copied.
+- Catalog-identity exception to "never parses the token": `catalog_account_identity()` reads the token file's non-secret `auth_method` and `id_token_email` claims (never `token`/`access_token`), hashes them in-process with blake2b, and returns the hash as Hermes' model-catalog cache key. The address never leaves that method, is never logged, written to disk, or sent over the network.
 - Temporary workspaces separate project state; they are not an OS sandbox. The agy child runs with the user's privileges, and prompts and workspace rules cross into Google's CLI/service.
 - Hermes tool approvals and the plugin's tool bridge are separate controls. Do not assume every agy tool name or version is supported, or that a workspace alone prevents execution.
 

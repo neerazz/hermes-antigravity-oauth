@@ -20,7 +20,7 @@ Hermes runs the agent loop; the Python plugin adapts model calls to Google's off
 
 The private HOME separates agy's workspace and session state. **It is not a credential sandbox or an OS sandbox.** The subprocess still runs as the host user.
 
-When an encrypted token file exists, the plugin exposes it inside that HOME via **symlink → hardlink → `copy2` fallback**. The plugin does not decrypt or parse its contents, but the fallback can copy the encrypted file. On macOS it also links the user's actual `~/Library/Keychains`, unless an explicit `ANTIGRAVITY_CONFIG_DIR` overrides that route. See [`process.py`](../process.py#L506-L596).
+When an encrypted token file exists, the plugin exposes it inside that HOME via **symlink → hardlink → `copy2` fallback**. The plugin does not decrypt or parse its contents (the sole exception is `catalog_account_identity()`, which reads only the non-secret `auth_method` / `id_token_email` claims and hashes them in-process as Hermes' catalog cache key), but the fallback can copy the encrypted file. On macOS it also links the user's actual `~/Library/Keychains`, unless an explicit `ANTIGRAVITY_CONFIG_DIR` overrides that route. See [`process.py`](../process.py#L506-L596).
 
 Local auth probes check file metadata or OS credential-store metadata. On Linux, `secret-tool search` itself loads secrets; the plugin discards stdout and inspects stderr metadata. This is narrower than a claim that no process ever reads credentials ([probe explanation](../process.py#L194-L202), [implementation](../process.py#L305-L315)). Client close terminates children before best-effort workspace cleanup; it does not revoke agy's account session ([`client.py`](../client.py#L337-L365)).
 

@@ -44,7 +44,7 @@ and finish with the setup report at the end of that file.
 
 Hermes runs the agent loop. The Python plugin adapts model calls to Google's official `agy` subprocess, which owns sign-in and Google network requests. SOUL and system instructions reach agy through workspace `GEMINI.md` rules.
 
-The private HOME isolates workspace/session state, **not credentials or OS access**. The plugin can link or copy the encrypted token file and links the real macOS Keychains directory. It does not decrypt or parse token contents. Supported native tool events become offered Hermes tool calls under Hermes approvals; this is not a universal native-tool sandbox.
+The private HOME isolates workspace/session state, **not credentials or OS access**. The plugin can link or copy the encrypted token file and links the real macOS Keychains directory. It does not decrypt the token or send it anywhere. The one exception: it reads the token file's two non-secret account claims (`auth_method`, `id_token_email`), hashes them in-process, and uses the hash only as Hermes' model-catalog cache key — so switching accounts refreshes the model list, while a routine token refresh does not. Supported native tool events become offered Hermes tool calls under Hermes approvals; this is not a universal native-tool sandbox.
 
 [Architecture and graph](docs/architecture.md) explains those boundaries. [Internals](docs/internals.md) covers exact model IDs, context limits and optional live reasoning. `/usage` and `hermes usage` report agy's model-group quota without a model turn.
 

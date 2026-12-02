@@ -1,14 +1,17 @@
 """Hand Hermes' persona (SOUL.md + system prompt) to agy as its own workspace rules.
 
 agy loads ``GEMINI.md`` from its workspace root as first-class rules, exactly as it does for a user
-running ``agy`` in a project. The plugin writes the Hermes system prompt there, which Hermes already
-builds with ``$HERMES_HOME/SOUL.md`` at its head, together with the tool-bridge contract. The per-turn
-stdin message then carries only tools and conversation, so every call looks like an ordinary agy
-session in a project that has rules.
+running ``agy`` in a project. When enabled, the plugin writes the Hermes system prompt there, which
+Hermes already builds with ``$HERMES_HOME/SOUL.md`` at its head, together with the tool-bridge
+contract. The per-turn stdin message then carries only tools and conversation, so every call looks
+like an ordinary agy session in a project that has rules.
 
-If a system prompt arrives without the SOUL (a trimmed auxiliary call, say), the file on disk is
-prepended so the persona never silently drops out. Set ``ANTIGRAVITY_WORKSPACE_RULES=0`` to fall back
-to inlining everything in the prompt.
+Workspace rules are **off by default**: SOUL and the system prompt travel inline in the prompt,
+which is the stable path. Writing ``GEMINI.md`` for large Hermes prompts is what triggers Google's
+upstream ``RESOURCE_EXHAUSTED (code 429)`` with no ``result`` event, so it is opt-in: set
+``ANTIGRAVITY_WORKSPACE_RULES=1`` (or ``true``/``yes``/``on``) to have the file written instead.
+When enabled, a system prompt that arrives without the SOUL (a trimmed auxiliary call, say) gets the
+file on disk prepended, so the persona never silently drops out.
 """
 
 from __future__ import annotations
@@ -23,7 +26,8 @@ _SOUL_PROBE_CHARS = 240
 
 
 def rules_enabled() -> bool:
-    return os.getenv("ANTIGRAVITY_WORKSPACE_RULES", "1").strip().lower() not in {"0", "false", "no", "off"}
+    """Workspace ``GEMINI.md`` rules are opt-in; unset or empty means inline."""
+    return os.getenv("ANTIGRAVITY_WORKSPACE_RULES", "").strip().lower() not in {"", "0", "false", "no", "off"}
 
 
 def hermes_soul_path() -> Path:

@@ -21,7 +21,8 @@ if str(plugin_dir) not in sys.path:
 # plugin is also installed, discovery would register that copy under another
 # package name and get_provider_profile() would return it, so patches against
 # `antigravity_plugin_entry` miss and the real agy binary runs.
-os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="agy_test_home_")
+_HERMES_HOME_DIR = tempfile.TemporaryDirectory(prefix="agy_test_home_")  # removed on interpreter exit
+os.environ["HERMES_HOME"] = _HERMES_HOME_DIR.name
 
 try:
     from providers import get_provider_profile

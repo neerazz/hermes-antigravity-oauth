@@ -88,6 +88,35 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 300.0
 
+
+def _stream_timeout_seconds(timeout: Any) -> float:
+    """Resolve ``create(timeout=...)`` into the stream's wall-clock budget.
+
+    Hermes does not pass a float on the streaming path: ``_stream_timeouts``
+    (agent/chat_completion_helpers.py) hands over
+    ``httpx.Timeout(connect=..., read=..., write=..., pool=...)``. Testing only
+    for ``int``/``float`` therefore dropped the caller's budget and pinned
+    every streaming turn to ``_DEFAULT_TIMEOUT_SECONDS``, so a long reasoning
+    turn died on this client's own deadline ("no result event, process still
+    alive") no matter what ``request_timeout_seconds`` said.
+
+    ``read`` is the attribute that owns model output -- it is the one Hermes
+    raises for slow local inference -- while ``write`` only bounds sending the
+    request. The deadline here covers the whole turn, so it tracks ``read``
+    and falls back to ``write`` only when ``read`` is unset. ``Timeouts``
+    leaves both ``None`` (no limit) in some shapes; that still resolves to the
+    default, because the stream loop needs a finite deadline to keep its
+    wall-clock contract and to stay interruptible.
+    """
+    if isinstance(timeout, (int, float)) and timeout > 0:
+        return float(timeout)
+    for attribute in ("read", "write"):
+        value = getattr(timeout, attribute, None)
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value)
+    return _DEFAULT_TIMEOUT_SECONDS
+
+
 # Issue #4 (Windows, WinError 32): terminating agy's process tree
 # (taskkill /F /T) is asynchronous, so a child -- or a grandchild -- can
 # still hold conversations/*.db for a short moment after termination
@@ -352,6 +381,34 @@ class AntigravityClient:
         # leave the client half-closed (issue #4).
         self._remove_temp_dir()
 
+    def cancel(self) -> None:
+        """Abort in-flight work from another thread; the client stays usable.
+
+        Hermes aborts a request with ``client.cancel()`` when it exists
+        (agent/client_lifecycle.py:_abort_request_slot_client) and otherwise
+        falls back to shutting down TCP sockets. This client owns no sockets --
+        it owns an ``agy`` child -- so the fallback reports
+        ``tcp_force_closed=0`` and the worker keeps the slot while a consumer
+        stays blocked in ``readline()``. Terminating the children closes their
+        stdout, which is the only thing that can end that read.
+
+        Idempotent, safe from any thread (``_lock`` is an RLock), never raises,
+        and never sets ``is_closed``: the next request simply spawns a fresh
+        worker. Terminating also drops the worker's conversation state, which
+        is intentional -- an aborted turn leaves the agy session in an unknown
+        state, so the next request must be a full prompt, not a delta.
+        """
+        try:
+            with self._lock:
+                self._terminate_worker_locked()
+                procs = tuple(self._active_processes)
+                self._active_processes.clear()
+            for proc in procs:
+                self._terminate_process(proc)
+        except Exception as exc:
+            # A cancellation helper must not turn an interrupt into an error.
+            logger.debug("Antigravity cancel failed: %s", exc)
+
     def _remove_temp_dir(self) -> None:
         """Remove the private workspace; cannot raise, cannot half-finish.
 
@@ -580,7 +637,7 @@ class AntigravityClient:
         *,
         model: str | None = None,
         messages: list[dict[str, Any]] | None = None,
-        timeout: float | None = None,
+        timeout: Any = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
         stream: bool = False,
@@ -608,11 +665,7 @@ class AntigravityClient:
             reasoning_emitter = collector_emitter(
                 extra_kwargs.get("_agy_session_id"), extra_kwargs.get("_agy_request_token"), client=self
             )
-        effective_timeout = (
-            float(timeout)
-            if isinstance(timeout, (int, float)) and timeout > 0
-            else _DEFAULT_TIMEOUT_SECONDS
-        )
+        effective_timeout = _stream_timeout_seconds(timeout)
 
         worker_acquired = self._worker_lock.acquire(blocking=False)
         if worker_acquired:

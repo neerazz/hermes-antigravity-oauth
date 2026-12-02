@@ -12,7 +12,7 @@ Hermes runs the agent loop; the Python plugin adapts model calls to Google's off
 |---|---|---|
 | Install | The npm or GitHub Packages CLI invokes `hermes plugins install` against this Git repository. The registry package is a Node installer, not the Python runtime. | [`package.json`](../package.json#L5-L15), [`bin/cli.js`](../bin/cli.js#L66-L87) |
 | Select | Hermes discovers the `antigravity-oauth` provider, whose `external_process` profile creates `AntigravityClient`. Its `chat.completions.create` interface is OpenAI-shaped; `agy://local` is a marker, not an HTTP endpoint. | [`__init__.py`](../__init__.py#L73-L80), [profile](../__init__.py#L267-L287), [`client.py`](../client.py#L250-L266) |
-| Prepare | The client writes SOUL and system instructions to workspace `GEMINI.md`. Changed rules retire the worker; disabled rules or a write failure fall back to inline instructions. | [`client.py`](../client.py#L456-L475), [`soul.py`](../soul.py#L21-L78) |
+| Prepare | By default SOUL and system instructions travel inline in the prompt. With `ANTIGRAVITY_WORKSPACE_RULES=1` the client writes them to workspace `GEMINI.md` instead; changed rules retire the worker, and a write failure falls back to inline instructions. | [`client.py`](../client.py#L456-L475), [`soul.py`](../soul.py#L28-L81) |
 | Call | The client launches or reuses an agy worker, or launches a one-shot subprocess. It sends prompts on stdin and consumes stream-json stdout. Agy makes the Google model request with its existing session. | [`client.py`](../client.py#L477-L576) |
 | Return | `AntigravityStream` produces OpenAI-shaped chunks. Non-streaming callers receive a collected completion, including tool calls, reasoning and usage when available. | [`stream.py`](../stream.py#L1130-L1217) |
 
@@ -20,7 +20,7 @@ Hermes runs the agent loop; the Python plugin adapts model calls to Google's off
 
 The private HOME separates agy's workspace and session state. **It is not a credential sandbox or an OS sandbox.** The subprocess still runs as the host user.
 
-When an encrypted token file exists, the plugin exposes it inside that HOME via **symlink → hardlink → `copy2` fallback**. The plugin does not decrypt or parse its contents, but the fallback can copy the encrypted file. On macOS it also links the user's actual `~/Library/Keychains`, unless an explicit `ANTIGRAVITY_CONFIG_DIR` overrides that route. See [`process.py`](../process.py#L506-L596).
+When an encrypted token file exists, the plugin exposes it inside that HOME via **symlink → hardlink → `copy2` fallback**. The plugin does not decrypt or parse its contents (the sole exception is `catalog_account_identity()`, which reads only the non-secret `auth_method` / `id_token_email` claims and hashes them in-process as Hermes' catalog cache key), but the fallback can copy the encrypted file. On macOS it also links the user's actual `~/Library/Keychains`, unless an explicit `ANTIGRAVITY_CONFIG_DIR` overrides that route. See [`process.py`](../process.py#L506-L596).
 
 Local auth probes check file metadata or OS credential-store metadata. On Linux, `secret-tool search` itself loads secrets; the plugin discards stdout and inspects stderr metadata. This is narrower than a claim that no process ever reads credentials ([probe explanation](../process.py#L194-L202), [implementation](../process.py#L305-L315)). Client close terminates children before best-effort workspace cleanup; it does not revoke agy's account session ([`client.py`](../client.py#L337-L365)).
 

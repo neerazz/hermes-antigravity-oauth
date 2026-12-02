@@ -71,6 +71,11 @@ class HostPathTests(unittest.TestCase):
             skip_memory=True,skip_background_review=True,load_soul_identity=False,
             reasoning_callback=server._agent_cbs(self.sid)['reasoning_callback'],
             stream_delta_callback=lambda text: None)
+        # This class covers the legacy blocking bridge, so it declares the
+        # opt-out explicitly instead of relying on the profile default: the
+        # provider now advertises supports_streaming, and only
+        # test_streaming_host_path_emits_chunks runs the native path.
+        self.agent._disable_streaming = True
         self.addCleanup(self.agent.client.close)
         server._sessions[self.sid] = {'agent':self.agent,'running':True,'show_reasoning':True,'profile_home':None}
         self.addCleanup(server._sessions.pop,self.sid,None)
@@ -142,6 +147,23 @@ class HostPathTests(unittest.TestCase):
             self.bridge.execution_middleware(request=self.request,next_call=downstream,
                 provider='antigravity-oauth',session_id=self.agent.session_id,turn_id='turn',api_request_id='req',model=self.agent.model)
         self.assertEqual(self.reasoning_frames(),[])
+
+    def test_streaming_host_path_emits_chunks(self):
+        """Native path: the profile advertises supports_streaming.
+
+        setUp opts the shared agent into the blocking bridge, so this case
+        clears the flag and proves the other half: _should_stream is True and
+        the provider's chunks actually reach the host consumer before the
+        response is assembled.
+        """
+        deltas = []
+        self.agent._disable_streaming = False
+        self.agent.stream_delta_callback = deltas.append
+        self.assertTrue(_should_stream(self.agent))
+        response = self.perform()
+        self.assertEqual(deltas, ['answer'], "chunks never reached the host consumer")
+        self.assertEqual(response.choices[0].message.content, 'answer')
+        self.assertEqual(response.choices[0].message.reasoning_content, 'private thinking')
 
     def test_provider_lifecycle_projection_idempotent_and_reinstalls_after_disposal(self):
         manager = get_plugin_manager()

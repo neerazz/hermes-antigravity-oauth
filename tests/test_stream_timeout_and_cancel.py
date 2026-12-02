@@ -19,9 +19,11 @@ All tests are offline: the child process is a mock, and no credential is read.
 
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -32,6 +34,7 @@ if str(plugin_dir) not in sys.path:
 
 import httpx
 
+import client as client_module
 from client import _DEFAULT_TIMEOUT_SECONDS, AntigravityClient
 
 MODEL = "gemini-4-argon"
@@ -56,6 +59,37 @@ def _mock_proc(lines: list[str]) -> MagicMock:
     proc.wait.return_value = 0
     proc.stdout.readline.side_effect = lines
     return proc
+
+
+class _BlockingPipeStdout:
+    """A real pipe standing in for agy's stdout, so ``readline()`` blocks.
+
+    A scripted ``MagicMock`` cannot block: an exhausted ``side_effect`` list
+    raises ``StopIteration`` immediately, which is what made the previous
+    version of the cancel test pass without ever exercising a wedged read.
+    Here the read end is a genuine pipe, so ``readline()`` blocks the reader
+    thread exactly like a stuck ``agy`` does, and ``release()`` closes the
+    write end -- the same EOF the kernel delivers when the child dies, which
+    is the only thing that can end that read.
+    """
+
+    def __init__(self, entered: threading.Event) -> None:
+        read_fd, self._write_fd = os.pipe()
+        self._file = os.fdopen(read_fd, "r", encoding="utf-8", errors="replace")
+        self._entered = entered
+
+    def readline(self, *args, **kwargs) -> str:
+        self._entered.set()
+        return self._file.readline(*args, **kwargs)
+
+    def close(self) -> None:
+        self._file.close()
+
+    def release(self) -> None:
+        """The child's end of the pipe closes (EOF); idempotent."""
+        write_fd, self._write_fd = self._write_fd, None
+        if write_fd is not None:
+            os.close(write_fd)
 
 
 class _ClientCase(unittest.TestCase):
@@ -83,12 +117,12 @@ class _ClientCase(unittest.TestCase):
         self.addCleanup(stream.close)
         return stream
 
-    def complete(self, *, proc=None):
+    def complete(self, *, proc=None, timeout=None):
         """Run one non-streaming turn so the client holds a live worker."""
         proc = proc or _mock_proc(_turn_lines("answer"))
         with patch("client.subprocess.Popen", return_value=proc):
             return self.client.chat.completions.create(
-                model=MODEL, messages=list(MESSAGES), stream=False
+                model=MODEL, messages=list(MESSAGES), stream=False, timeout=timeout
             ), proc
 
 
@@ -122,8 +156,23 @@ class StreamTimeoutTests(_ClientCase):
         self.assertEqual(self.stream_with(None).timeout, _DEFAULT_TIMEOUT_SECONDS)
 
     def test_non_streaming_turn_uses_the_same_resolution(self):
-        # The oneshot/blocking path takes the same value; one helper, both paths.
-        response, _proc = self.complete()
+        # stream=False never yields chunks: it goes through
+        # collect_stream_completion, so the budget can only be observed where
+        # AntigravityStream is constructed. Pin the resolution on THIS path --
+        # before the fix the turn silently resolved to the 300s default even
+        # though the caller asked for a 900s read budget.
+        captured: dict = {}
+        real_stream = client_module.AntigravityStream
+
+        def spy(**kwargs):
+            captured["timeout"] = kwargs["timeout"]
+            return real_stream(**kwargs)
+
+        with patch("client.AntigravityStream", side_effect=spy):
+            response, _proc = self.complete(
+                timeout=httpx.Timeout(connect=60, read=900, write=30, pool=60)
+            )
+        self.assertEqual(captured["timeout"], 900.0)
         self.assertEqual(response.choices[0].message.content, "answer")
 
 
@@ -160,7 +209,20 @@ class CancelTests(_ClientCase):
         self.assertEqual(response.choices[0].message.content, "second answer")
 
     def test_cancel_from_another_thread_unblocks_a_waiting_consumer(self):
-        proc = _mock_proc([])  # empty stdout: readline() blocks like a wedged agy
+        # The reader must be GENUINELY wedged: a real pipe means readline()
+        # blocks until the child's end closes, which is what a hung agy does.
+        # `entered` proves the read is in flight before cancel() is called; a
+        # scripted mock could never produce that state (it raises
+        # StopIteration instead), which is how this case used to pass green
+        # while never exercising the code under test.
+        entered = threading.Event()
+        stdout = _BlockingPipeStdout(entered)
+        self.addCleanup(stdout.close)
+        self.addCleanup(stdout.release)  # unblock any reader still stuck
+        proc = _mock_proc([])
+        proc.stdout = stdout
+        proc.terminate.side_effect = stdout.release  # child death = EOF on the pipe
+
         stream = self.stream_with(None, proc=proc)
         chunks: list = []
         failure: list = []
@@ -173,10 +235,24 @@ class CancelTests(_ClientCase):
 
         reader = threading.Thread(target=consume, daemon=True)
         reader.start()
+        self.assertTrue(entered.wait(timeout=2), "the reader never reached a blocking readline()")
+        self.assertTrue(reader.is_alive(), "the reader was not blocked, nothing to unblock")
+        self.assertEqual(chunks, [], "a wedged agy produced chunks before cancel()")
+
+        started = time.monotonic()
         self.client.cancel()
-        reader.join(timeout=10)
-        self.assertFalse(reader.is_alive(), "cancel() did not unblock the blocked reader")
-        self.assertTrue(proc.terminate.called)
+        reader.join(timeout=2)
+        elapsed = time.monotonic() - started
+
+        self.assertFalse(
+            reader.is_alive(),
+            f"cancel() did not unblock the blocked reader within {elapsed:.2f}s",
+        )
+        self.assertTrue(proc.terminate.called, "cancel() never terminated the blocked child")
+        self.assertFalse(
+            [exc for exc in failure if isinstance(exc, StopIteration)],
+            f"the reader died on StopIteration, not on cancel(): {failure!r}",
+        )
 
     def test_cancel_never_raises_even_if_termination_explodes(self):
         self.complete()

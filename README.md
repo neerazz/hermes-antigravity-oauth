@@ -90,6 +90,9 @@ The unscoped `npx hermes-antigravity-oauth` remains the recommended route and ne
 | `ANTIGRAVITY_COMMAND` | `agy` | Path to the agy binary |
 | `ANTIGRAVITY_WORKSPACE_RULES` | `1` | `0` sends SOUL and system instructions inline instead of `GEMINI.md` |
 | `ANTIGRAVITY_CONTEXT_LENGTH` | unset | Override Hermes' context metadata ([details](docs/internals.md#context-metadata-and-serving-limits)) |
+| `ANTIGRAVITY_IDLE_TIMEOUT_SECONDS` | `180` | Stall guard: a turn with no agy event and no thinking for this long is killed and fails retryably (`0` disables) |
+| `ANTIGRAVITY_MAX_OUTPUT_TOKENS` | `64000` | Output cap per turn (streamed text + thinking, or agy's step usage); a runaway turn is stopped, complete tool calls are kept (`0` disables) |
+| `ANTIGRAVITY_WORKER_IDLE_SECONDS` | `900` | A persistent agy worker unused this long is retired; the next turn respawns it (`0` disables) |
 
 ## Contribute and release
 

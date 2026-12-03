@@ -150,7 +150,7 @@ def _slow_readline(
         if thread_names is not None:
             thread_names.append(threading.current_thread().name)
         if thread_counts is not None:
-            thread_counts.append(threading.active_count())
+            thread_counts.append(sum(1 for t in threading.enumerate() if t.name != "agy-worker-idle-reaper"))
         time.sleep(latency)
         return next(pending, "")
 
@@ -459,10 +459,15 @@ class AsyncStreamSemanticsTests(_PinnedSeamsMixin, unittest.TestCase):
             time.sleep(0.01)
             live = [t for t in executor._threads if t.is_alive()]
         self.assertFalse(live, "an agy-stream thread outlived the stream")
+        # The process-wide idle reaper (one shared daemon for all clients,
+        # started on the first successful worker turn) is not a stream thread.
+        def _count() -> int:
+            return sum(1 for t in threading.enumerate() if t.name != "agy-worker-idle-reaper")
+
         deadline = time.monotonic() + timeout
-        while threading.active_count() > baseline and time.monotonic() < deadline:
+        while _count() > baseline and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertEqual(threading.active_count(), baseline)
+        self.assertEqual(_count(), baseline)
 
     def test_exhausted_worker_stream_retires_its_executor(self):
         # The worker SUCCESS path deliberately does not call close() (the
@@ -472,7 +477,7 @@ class AsyncStreamSemanticsTests(_PinnedSeamsMixin, unittest.TestCase):
         # StopIteration path does that, for sync and async consumers alike
         # (__anext__ reaches it through _pull_chunk -> __next__).
         client = self._client()
-        baseline_threads = threading.active_count()
+        baseline_threads = sum(1 for t in threading.enumerate() if t.name != "agy-worker-idle-reaper")
         with patch("subprocess.Popen", return_value=_mock_proc(self._turn_lines())):
             stream = client.chat.completions.create(model=MODEL, messages=MESSAGES, stream=True)
 
@@ -676,7 +681,7 @@ class AsyncStreamSemanticsTests(_PinnedSeamsMixin, unittest.TestCase):
         client = self._client()
         read_threads: list[str] = []
         read_thread_counts: list[int] = []
-        baseline_threads = threading.active_count()
+        baseline_threads = sum(1 for t in threading.enumerate() if t.name != "agy-worker-idle-reaper")
         proc = _mock_proc([])
         proc.stdout.readline.side_effect = _slow_readline(
             _lines_for(_turn_events("conv-1", "answer one", TURN_1_USAGE)),

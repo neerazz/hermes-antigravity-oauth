@@ -737,6 +737,61 @@ class AntigravityPluginTests(unittest.TestCase):
             self.assertEqual(profile.build_api_kwargs_extras(model=model, reasoning_config={"enabled": False}), ({}, {"reasoning_effort": "low"}))
             self.assertEqual(profile.build_api_kwargs_extras(model=model, reasoning_config={"effort": "invalid"}), ({}, {}))
 
+    def test_variant_family_off_by_default(self):
+        from models import collapse_variants, is_variant_family, resolve_model_and_effort
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTIGRAVITY_VARIANT_FAMILIES", None)
+            ids = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]
+            self.assertEqual(collapse_variants(ids), ids)
+            self.assertFalse(is_variant_family("gemini-4-hydrogen"))
+            # Unchanged upstream behaviour: suffixless Gemini forwards --effort verbatim.
+            self.assertEqual(resolve_model_and_effort("gemini-4-hydrogen", "high"), ("gemini-4-hydrogen", "high"))
+
+    def test_variant_family_resolution(self):
+        from models import resolve_model_and_effort
+        family = "gemini-4-hydrogen"
+        with patch.dict(os.environ, {"ANTIGRAVITY_VARIANT_FAMILIES": f" {family} , other-family "}):
+            for effort in ("low", "medium", "high", "xhigh"):
+                with self.subTest(effort=effort):
+                    self.assertEqual(resolve_model_and_effort(family, effort), (f"{family}-{effort}", None))
+            self.assertEqual(resolve_model_and_effort(family, "max"), (f"{family}-xhigh", None))
+            self.assertEqual(resolve_model_and_effort(family, "none"), (f"{family}-low", None))
+            self.assertEqual(resolve_model_and_effort(family, "minimal"), (f"{family}-low", None))
+            self.assertEqual(resolve_model_and_effort(family, None), (f"{family}-medium", None))
+            self.assertEqual(resolve_model_and_effort(family, "invalid"), (f"{family}-medium", None))
+            # Exact native IDs and models outside the opted-in families stay verbatim.
+            self.assertEqual(resolve_model_and_effort(f"{family}-low", "xhigh"), (f"{family}-low", None))
+            self.assertEqual(resolve_model_and_effort("gemini-3.8-flash", "high"), ("gemini-3.8-flash", "high"))
+            for model in self._LIVE_IDS:
+                self.assertEqual(resolve_model_and_effort(model, "high"), (model, None))
+
+    def test_variant_family_profile_efforts_and_extras(self):
+        profile = get_provider_profile("antigravity-oauth")
+        with patch.dict(os.environ, {"ANTIGRAVITY_VARIANT_FAMILIES": "gemini-4-hydrogen"}):
+            self.assertEqual(profile.supported_reasoning_efforts("gemini-4-hydrogen"), ("low", "medium", "high", "xhigh"))
+            self.assertEqual(
+                profile.build_api_kwargs_extras(model="gemini-4-hydrogen", reasoning_config={"effort": "high"}),
+                ({}, {"reasoning_effort": "high"}),
+            )
+            self.assertEqual(profile.supported_reasoning_efforts("gemini-4-hydrogen-high"), ())
+            self.assertEqual(profile.supported_reasoning_efforts("gemini-3.8-flash"), ("low", "medium", "high", "xhigh", "max"))
+
+    def test_variant_family_fetch_models_collapses(self):
+        table = (
+            "Fetching available models...\n"
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+            "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
+            "gemini-3.8-flash-high\tGemini Flash High\n"
+            "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+            "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+        )
+        with patch.dict(os.environ, {"ANTIGRAVITY_VARIANT_FAMILIES": "gemini-4-hydrogen"}):
+            self.assertEqual(self._fetch_fixture(table), ["gemini-4-hydrogen", "gemini-3.8-flash-high"])
+            self.assertIsNone(self._fetch_fixture("Fetching available models...\n"))
+            self.assertEqual(self._fetch_fixture(""), [])
+        os.environ.pop("ANTIGRAVITY_VARIANT_FAMILIES", None)
+        self.assertEqual(len(self._fetch_fixture(table)), 5)
+
     def _fetch_fixture(self, output, returncode=0):
         # Patch the package-qualified client used by the registered profile.
         with patch("antigravity_plugin_entry.client.resolve_agy_command", return_value="fixture-agy"), patch.object(

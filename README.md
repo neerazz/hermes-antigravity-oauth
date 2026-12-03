@@ -90,6 +90,7 @@ The unscoped `npx hermes-antigravity-oauth` remains the recommended route and ne
 | `ANTIGRAVITY_COMMAND` | `agy` | Path to the agy binary |
 | `ANTIGRAVITY_WORKSPACE_RULES` | `1` | `0` sends SOUL and system instructions inline instead of `GEMINI.md` |
 | `ANTIGRAVITY_CONTEXT_LENGTH` | unset | Override Hermes' context metadata ([details](docs/internals.md#context-metadata-and-serving-limits)) |
+| `ANTIGRAVITY_VARIANT_FAMILIES` | unset | Comma-separated families (e.g. `gemini-4-hydrogen`) listed as one model whose effort picks the native variant ([details](docs/internals.md#variant-families)) |
 
 ## Contribute and release
 

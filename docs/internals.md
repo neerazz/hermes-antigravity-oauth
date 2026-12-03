@@ -24,6 +24,26 @@ accepts `low`, `medium`, `high`, `xhigh` and `max` without generating a model ID
 downgrading `max`. Claude and GPT-OSS get no separate flag. Generation-pinned
 aliases and implicit plugin model/effort defaults are not used.
 
+### Variant families
+
+Some families are only served as native effort variants (`agy models` lists
+`gemini-4-hydrogen-low`, `-medium`, `-high` and `-xhigh`, but no bare ID), so the
+picker shows four near-identical models and the Hermes effort selector does nothing.
+Setting `ANTIGRAVITY_VARIANT_FAMILIES=gemini-4-hydrogen` (comma-separated, opt-in,
+unset by default) changes that for the listed families only:
+
+- discovery replaces the family's native variants with one family ID, at the
+  position of its first variant; other rows are untouched;
+- `supported_reasoning_efforts` for the family ID is `low`, `medium`, `high`, `xhigh`;
+- the selected effort chooses the native variant passed to `--model`
+  (`gemini-4-hydrogen` + `high` → `--model gemini-4-hydrogen-high`) and no separate
+  `--effort` flag is sent. No effort means `medium`; `none`/`minimal` mean `low`;
+  `max` means `xhigh`.
+
+The variant ID is built from the family name and the effort, not looked up, so a
+family should only be listed if `agy models` really serves all four variants.
+Exact native IDs, including the family's own variants, are still passed verbatim.
+
 ## Context metadata and serving limits
 
 `ANTIGRAVITY_CONTEXT_LENGTH` accepts a positive integer token budget as an explicit

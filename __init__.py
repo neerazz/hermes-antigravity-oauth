@@ -23,9 +23,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 try:
-    from .models import _CLI_EFFORTS, _FALLBACK_MODELS, _normalize_effort, supports_effort_flag
+    from .models import (_CLI_EFFORTS, _FALLBACK_MODELS, _FAMILY_EFFORTS, _normalize_effort, collapse_variants,
+                         is_variant_family, supports_effort_flag)
 except ImportError:  # flat source tree under test
-    from models import _CLI_EFFORTS, _FALLBACK_MODELS, _normalize_effort, supports_effort_flag
+    from models import (_CLI_EFFORTS, _FALLBACK_MODELS, _FAMILY_EFFORTS, _normalize_effort, collapse_variants,
+                        is_variant_family, supports_effort_flag)
 
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*")
 _TABLE_HEADERS = {"id", "model", "model id", "model_id"}
@@ -90,7 +92,12 @@ class AntigravityOAuthProfile(ProviderProfile):
     def supported_reasoning_efforts(
         self, model: str | None
     ) -> tuple[str, ...] | None:
-        """Native variants own their effort; only suffixless Gemini accepts a flag."""
+        """Native variants own their effort; only suffixless Gemini accepts a flag.
+
+        An opted-in variant family (ANTIGRAVITY_VARIANT_FAMILIES) offers its native variants' efforts.
+        """
+        if is_variant_family(model):
+            return _FAMILY_EFFORTS
         return _CLI_EFFORTS if supports_effort_flag(model) else ()
 
     def build_api_kwargs_extras(
@@ -154,7 +161,8 @@ class AntigravityOAuthProfile(ProviderProfile):
             if res.returncode != 0:
                 logger.debug("Antigravity model discovery exited %s", res.returncode)
                 return None
-            return _parse_model_table(res.stdout)
+            parsed = _parse_model_table(res.stdout)
+            return collapse_variants(parsed) if parsed else parsed
         except Exception as exc:
             logger.debug("Antigravity fetch_models failed: %s", exc)
 

@@ -37,6 +37,7 @@ try:
         resolve_agy_command,
         resolve_real_token_path,
         setup_isolated_home,
+        sync_isolated_token_back,
         terminate_process,
     )
     from .prompt import (
@@ -68,6 +69,7 @@ except ImportError:
         resolve_agy_command,
         resolve_real_token_path,
         setup_isolated_home,
+        sync_isolated_token_back,
         terminate_process,
     )
     from prompt import (
@@ -347,6 +349,10 @@ class AntigravityClient:
             self._active_processes.clear()
         for proc in procs:
             self._terminate_process(proc)
+        # Sync any refreshed private worker token back to ANTIGRAVITY_CONFIG_DIR
+        # before removing the temporary workspace.
+        with contextlib.suppress(Exception):
+            sync_isolated_token_back(self._isolated_gemini_dir)
         # Phase 2 -- remove the private workspace, retrying transient
         # failures. close() must never raise from cleanup and must never
         # leave the client half-closed (issue #4).

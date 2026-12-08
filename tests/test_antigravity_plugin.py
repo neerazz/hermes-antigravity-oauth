@@ -2022,6 +2022,105 @@ class AntigravityPluginTests(unittest.TestCase):
             self.assertIn("Individual quota reached", str(ctx.exception))
             mock_client._terminate_process.assert_called_with(mock_proc)
 
+    def test_profile_does_not_advertise_vision(self):
+        profile = get_provider_profile("antigravity-oauth")
+        self.assertIsNotNone(profile)
+        self.assertFalse(profile.supports_vision)
+
+    def test_profile_declares_per_model_supports_vision_false(self):
+        profile = get_provider_profile("antigravity-oauth")
+        self.assertIsNotNone(profile)
+        caps = getattr(profile, "model_capabilities", None)
+        self.assertIsInstance(caps, dict)
+        for model_id in ("gemini-4-hydrogen-medium", "gemini-4-neon-medium"):
+            with self.subTest(model=model_id):
+                self.assertIn(model_id, caps)
+                self.assertIs(caps.get(model_id, {}).get("supports_vision"), False)
+        self.assertEqual(caps.get("", {}), {})
+
+        try:
+            from agent.image_routing import _lookup_supports_vision
+        except ImportError:
+            _lookup_supports_vision = None
+        if _lookup_supports_vision is not None:
+            self.assertIs(
+                _lookup_supports_vision("antigravity-oauth", "gemini-4-hydrogen-medium", {}),
+                False,
+            )
+
+    def test_render_message_content_surfaces_omitted_non_text_parts(self):
+        secret_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        mixed = [
+            {"type": "text", "text": "Describe this image."},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{secret_b64}"}},
+        ]
+        with self.assertLogs("prompt", level="WARNING") as cm:
+            rendered = _render_message_content(mixed)
+
+        self.assertIn("Describe this image.", rendered)
+        self.assertIn("[image omitted: the Antigravity provider does not forward images]", rendered)
+        self.assertNotIn(secret_b64, rendered)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("image_url", cm.output[0])
+        self.assertNotIn(secret_b64, cm.output[0])
+
+    def test_render_message_content_handles_other_non_text_and_malformed_parts(self):
+        parts = [
+            None,
+            42,
+            ["unexpected-list"],
+            {"type": "input_image", "image_url": "https://example.com/a.png"},
+            {"type": "image", "content": "base64-payload-should-not-leak"},
+            {"type": "input_audio", "data": "audio-bytes"},
+            {"type": 123},
+            {"type": "text", "text": "Final note"},
+        ]
+        with self.assertLogs("prompt", level="WARNING") as cm:
+            rendered = _render_message_content(parts)
+
+        self.assertEqual(
+            rendered,
+            "\n".join([
+                "[image omitted: the Antigravity provider does not forward images]",
+                "[image omitted: the Antigravity provider does not forward images]",
+                "[input_audio content omitted: not supported by the Antigravity provider]",
+                "[123 content omitted: not supported by the Antigravity provider]",
+                "Final note",
+            ]),
+        )
+        self.assertNotIn("base64-payload-should-not-leak", rendered)
+        self.assertNotIn("audio-bytes", rendered)
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("input_image, image, input_audio, 123", cm.output[0])
+        self.assertNotIn("base64-payload-should-not-leak", cm.output[0])
+
+    def test_render_message_content_preserves_typed_text_and_content_parts(self):
+        parts = [
+            {"type": "input_text", "text": "User prompt text"},
+            {"type": "output_text", "text": "Assistant reply text"},
+            {"type": "tool_result", "content": "Tool output text"},
+            {"type": "tool_result", "content": 456},
+            {"type": "input_audio", "data": "audio-bytes"},
+        ]
+        with self.assertLogs("prompt", level="WARNING") as cm:
+            rendered = _render_message_content(parts)
+
+        self.assertEqual(
+            rendered,
+            "\n".join([
+                "User prompt text",
+                "Assistant reply text",
+                "Tool output text",
+                "456",
+                "[input_audio content omitted: not supported by the Antigravity provider]",
+            ]),
+        )
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("input_audio", cm.output[0])
+        self.assertNotIn("tool_result", cm.output[0])
+        self.assertNotIn("input_text", cm.output[0])
+        self.assertNotIn("output_text", cm.output[0])
+
 
 if __name__ == "__main__":
     unittest.main()

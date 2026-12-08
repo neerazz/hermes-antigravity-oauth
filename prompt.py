@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from types import SimpleNamespace
 from typing import Any, Sequence
+
+logger = logging.getLogger(__name__)
 
 _ROLE_LABELS = {
     "system": "System",
@@ -510,6 +513,62 @@ def _longest_tool_call_prefix_match(text: str) -> int:
     return 0
 
 
+_ESCAPE_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
+_VALID_JSON_ESCAPES = frozenset('"\\/bfnrtu')
+
+
+def _repair_json_escapes(text: str) -> str:
+    """Fix backslash escapes JSON rejects, scanning escape pairs left to right.
+
+    ``\\'`` becomes ``'`` (a JS-style escape; the intended text is the quote). Any other invalid
+    escape such as ``\\.`` or ``\\d`` keeps its backslash literally (``\\\\.``), which is what a
+    shell or regex argument meant. Valid escapes, including ``\\\\``, are left untouched.
+    """
+
+    def _fix(m: re.Match[str]) -> str:
+        ch = m.group(1)
+        if ch in _VALID_JSON_ESCAPES:
+            return m.group(0)
+        if ch == "'":
+            return "'"
+        return "\\\\" + ch
+
+    return _ESCAPE_PAIR_RE.sub(_fix, text)
+
+
+def _normalize_tool_arguments(name: str, args: str) -> str:
+    """Return ``args`` as strict JSON when a lossless-intent repair exists, else unchanged.
+
+    Gemini sometimes emits arguments with raw control characters (literal newlines inside a
+    string) or invalid escapes (``\\'``, ``\\.``). Hermes rejects those and silently re-runs the
+    whole API call, which discards the turn and respawns the agy worker. Valid JSON is returned
+    byte-identical; anything that still fails after repair is returned unchanged so Hermes'
+    own invalid/truncated-arguments handling still applies.
+    """
+    if not isinstance(args, str) or not args.strip():
+        return args
+    try:
+        json.loads(args)
+        return args
+    except (json.JSONDecodeError, ValueError):
+        pass
+    for kind, candidate in (
+        ("control-chars", args),
+        ("escapes", _repair_json_escapes(args)),
+    ):
+        try:
+            obj = json.loads(candidate, strict=False)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        fixed = json.dumps(obj, ensure_ascii=False)
+        logger.info(
+            "Antigravity: repaired tool-call arguments for %s (%s, %d chars)",
+            name or "?", kind, len(args),
+        )
+        return fixed
+    return args
+
+
 def _parse_tool_block(block: str) -> tuple[list[Any], str]:
     """Parse tool call blocks, returning (tool_call_deltas, cleaned_text)."""
     calls = []
@@ -548,6 +607,7 @@ def _parse_tool_block(block: str) -> tuple[list[Any], str]:
         args = getattr(fn, "arguments", "{}") if fn else "{}"
         if not isinstance(args, str):
             args = json.dumps(args, ensure_ascii=False)
+        args = _normalize_tool_arguments(name, args)
         deltas.append(
             SimpleNamespace(
                 index=i,

@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import subprocess
+from dataclasses import fields as dataclass_fields, is_dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -154,7 +155,12 @@ class AntigravityOAuthProfile(ProviderProfile):
             if res.returncode != 0:
                 logger.debug("Antigravity model discovery exited %s", res.returncode)
                 return None
-            return _parse_model_table(res.stdout)
+            models = _parse_model_table(res.stdout)
+            caps = getattr(self, "model_capabilities", None)
+            if models and isinstance(caps, dict):
+                for model_id in models:
+                    caps.setdefault(model_id, {"supports_vision": False})
+            return models
         except Exception as exc:
             logger.debug("Antigravity fetch_models failed: %s", exc)
 
@@ -264,6 +270,45 @@ try:
 except ImportError:  # flat source tree under test
     from auth import antigravity_auth_handler
 
+class _NonVisionModelCapabilities(dict):
+    """Per-model capability map declaring ``supports_vision: False`` for all agy models.
+
+    ``agy`` headless CLI only accepts text prompts, and its model catalog is
+    discovered dynamically rather than enumerated in ``_FALLBACK_MODELS``.
+    Returning ``{"supports_vision": False}`` for any non-empty model ID ensures
+    ``agent.models_dev._provider_model_capabilities`` resolves exact lookups
+    without hardcoding a stale model list, while ``_FALLBACK_MODELS`` and
+    ``fetch_models`` materialize known IDs.
+    """
+
+    _DEFAULT_CAPS: dict[str, bool] = {"supports_vision": False}
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and bool(key)
+
+    def __getitem__(self, key: str) -> dict[str, Any]:
+        if isinstance(key, str) and key:
+            return dict(super().get(key, self._DEFAULT_CAPS))
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if isinstance(key, str) and key:
+            return dict(super().get(key, self._DEFAULT_CAPS))
+        return default
+
+
+def _build_model_capabilities() -> _NonVisionModelCapabilities:
+    return _NonVisionModelCapabilities(
+        {model_id: {"supports_vision": False} for model_id in _FALLBACK_MODELS}
+    )
+
+
+_optional_profile_kwargs: dict[str, Any] = {}
+if is_dataclass(ProviderProfile) and any(
+    f.name == "model_capabilities" for f in dataclass_fields(ProviderProfile)
+):
+    _optional_profile_kwargs["model_capabilities"] = _build_model_capabilities()
+
 antigravity_profile = AntigravityOAuthProfile(
     name="antigravity-oauth",
     aliases=("agy-oauth", "google-antigravity"),
@@ -282,6 +327,7 @@ antigravity_profile = AntigravityOAuthProfile(
     supports_vision=False,  # agy headless only accepts text; let Hermes route vision to the auxiliary vision model
     classify_api_error=_classify_antigravity_error,
     auth_handler=antigravity_auth_handler,
+    **_optional_profile_kwargs,
 )
 
 register_provider(antigravity_profile)

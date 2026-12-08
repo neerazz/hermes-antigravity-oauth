@@ -2027,6 +2027,27 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsNotNone(profile)
         self.assertFalse(profile.supports_vision)
 
+    def test_profile_declares_per_model_supports_vision_false(self):
+        profile = get_provider_profile("antigravity-oauth")
+        self.assertIsNotNone(profile)
+        caps = getattr(profile, "model_capabilities", None)
+        self.assertIsInstance(caps, dict)
+        for model_id in ("gemini-4-hydrogen-medium", "gemini-4-neon-medium"):
+            with self.subTest(model=model_id):
+                self.assertIn(model_id, caps)
+                self.assertIs(caps.get(model_id, {}).get("supports_vision"), False)
+        self.assertEqual(caps.get("", {}), {})
+
+        try:
+            from agent.image_routing import _lookup_supports_vision
+        except ImportError:
+            _lookup_supports_vision = None
+        if _lookup_supports_vision is not None:
+            self.assertIs(
+                _lookup_supports_vision("antigravity-oauth", "gemini-4-hydrogen-medium", {}),
+                False,
+            )
+
     def test_render_message_content_surfaces_omitted_non_text_parts(self):
         secret_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
         mixed = [

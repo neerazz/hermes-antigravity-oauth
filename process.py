@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +117,85 @@ def resolve_agy_command() -> str:
     return "agy"
 
 
+def _is_valid_json_token_file(path: Path) -> bool:
+    """True if path is a regular file containing a non-empty JSON object."""
+    try:
+        if not path.is_file():
+            return False
+        raw = path.read_bytes()
+        if len(raw) <= 10:
+            return False
+        parsed = json.loads(raw.decode("utf-8"))
+        return isinstance(parsed, dict) and bool(parsed)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+
+
+@contextlib.contextmanager
+def _token_lock(config_dir: Path):
+    """Exclusive advisory lock on config_dir/.token.lock (no-op on Windows)."""
+    lock_file = None
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    try:
+        config_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = config_dir / ".token.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        lock_file = os.fdopen(fd, "r+")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+    except OSError:
+        yield
+    finally:
+        if lock_file is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                lock_file.close()
+
+
+def _atomic_write_token(dest: Path, data: bytes) -> None:
+    """Write token bytes atomically (0600 temp file + fsync + os.replace)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, dest)
+        with contextlib.suppress(OSError):
+            os.chmod(dest, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _restore_token_from_backup(config_path: Path, filename: str) -> Path | None:
+    """Restore canonical token from <filename>.bak if backup is valid JSON."""
+    target = config_path / filename
+    backup = config_path / f"{filename}.bak"
+    if not _is_valid_json_token_file(backup):
+        return None
+    with _token_lock(config_path):
+        if _is_valid_json_token_file(target):
+            return target
+        if not _is_valid_json_token_file(backup):
+            return None
+        try:
+            _atomic_write_token(target, backup.read_bytes())
+            return target
+        except OSError:
+            return None
+
+
 def resolve_real_token_path() -> Path | None:
     """Locate the authentic Antigravity OAuth token on the host.
 
@@ -130,7 +211,15 @@ def resolve_real_token_path() -> Path | None:
         for filename in _TOKEN_FILENAMES:
             explicit = config_path / filename
             if _is_existing_file(explicit):
+                if not _is_valid_json_token_file(explicit):
+                    restored = _restore_token_from_backup(config_path, filename)
+                    if restored is not None:
+                        return restored
                 return explicit
+        for filename in _TOKEN_FILENAMES:
+            restored = _restore_token_from_backup(config_path, filename)
+            if restored is not None:
+                return restored
         return None
 
     home_base = Path.home() / ".gemini" / "antigravity-cli"
@@ -548,14 +637,24 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
             with contextlib.suppress(OSError):
                 isolated_token.unlink()
         if not isolated_token.exists():
-            try:
-                os.symlink(real_token, isolated_token)
-            except OSError:
+            # When ANTIGRAVITY_CONFIG_DIR is set, give each worker a private
+            # copy instead of a shared symlink so concurrent agy token
+            # refreshes cannot race-write or corrupt the canonical file
+            # (upstream agy #2111). Refreshed tokens are validated and
+            # atomically promoted back by sync_isolated_token_back().
+            if os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip() and not is_resolved_source:
+                with contextlib.suppress(OSError):
+                    shutil.copy2(real_token, isolated_token)
+                    os.chmod(isolated_token, 0o600)
+            else:
                 try:
-                    os.link(real_token, isolated_token)
+                    os.symlink(real_token, isolated_token)
                 except OSError:
-                    with contextlib.suppress(OSError):
-                        shutil.copy2(real_token, isolated_token)
+                    try:
+                        os.link(real_token, isolated_token)
+                    except OSError:
+                        with contextlib.suppress(OSError):
+                            shutil.copy2(real_token, isolated_token)
 
     _link_macos_keychains(isolated_home)
     return isolated_home, isolated_gemini_dir
@@ -605,7 +704,61 @@ def build_child_env(isolated_home: Path | str) -> dict[str, str]:
     env["USERPROFILE"] = home_str
     if "HOMEPATH" in env:
         env["HOMEPATH"] = home_str
+    # On macOS with an explicit ANTIGRAVITY_CONFIG_DIR, force agy's
+    # composite_token_storage into file-based mode so concurrent workers
+    # never race on macOS Keychain (`security add-generic-password -U`
+    # exit 45 deletes the shared Keychain item; upstream agy #1959).
+    if sys.platform == "darwin" and os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip():
+        env.setdefault("SSH_TTY", "/dev/ttys000")
     return env
+
+
+def sync_isolated_token_back(isolated_gemini_dir: Path | str | None) -> bool:
+    """Atomically promote a refreshed private worker token back to ANTIGRAVITY_CONFIG_DIR.
+
+    Only active when ANTIGRAVITY_CONFIG_DIR is set. Validates that the
+    worker's token file is valid JSON (guarding against agy #2111 stray
+    trailing bytes / partial writes), backs up the previous valid canonical
+    token to `<name>.bak`, and swaps the new bytes in under an exclusive lock.
+    Never raises and never logs token contents.
+    """
+    token_dir = os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
+    if not token_dir or not isolated_gemini_dir:
+        return False
+    config_path = Path(token_dir)
+    iso_dir = Path(isolated_gemini_dir)
+    for filename in _TOKEN_FILENAMES:
+        iso_token = iso_dir / filename
+        if os.path.islink(iso_token) or not _is_valid_json_token_file(iso_token):
+            continue
+        canonical = config_path / filename
+        with contextlib.suppress(OSError):
+            if iso_token.resolve() == canonical.resolve():
+                continue
+        with _token_lock(config_path):
+            try:
+                new_bytes = iso_token.read_bytes()
+                iso_mtime = iso_token.stat().st_mtime
+            except OSError:
+                continue
+            canonical_valid = _is_valid_json_token_file(canonical)
+            if canonical_valid:
+                try:
+                    old_bytes = canonical.read_bytes()
+                    old_mtime = canonical.stat().st_mtime
+                except OSError:
+                    old_bytes = b""
+                    old_mtime = 0.0
+                if new_bytes == old_bytes or iso_mtime < old_mtime:
+                    return False
+                with contextlib.suppress(OSError):
+                    _atomic_write_token(config_path / f"{filename}.bak", old_bytes)
+            try:
+                _atomic_write_token(canonical, new_bytes)
+                return True
+            except OSError:
+                return False
+    return False
 
 
 def _check_early_quota_error(

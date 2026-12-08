@@ -113,8 +113,14 @@ def _fit_transcript_to_budget(
     # from oldest to newest before dropping whole turns.
     for idx, item in enumerate(transcript_items):
         if item["compact"] != entries[idx]:
-            entries[idx] = item["compact"]
-            chars, utf8_bytes = _assembled_size(entries)
+            old_entry = entries[idx]
+            new_entry = item["compact"]
+
+            # Incrementally update counters to avoid O(N^2) string assembly and encoding
+            chars += len(new_entry) - len(old_entry)
+            utf8_bytes += len(new_entry.encode("utf-8")) - len(old_entry.encode("utf-8"))
+
+            entries[idx] = new_entry
             if chars <= max_prompt_chars and utf8_bytes <= max_prompt_bytes:
                 return entries
 

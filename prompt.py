@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from types import SimpleNamespace
 from typing import Any, Sequence
+
+logger = logging.getLogger(__name__)
 
 _ROLE_LABELS = {
     "system": "System",
@@ -33,26 +36,67 @@ _TOOL_CALL_PREFIXES = tuple(
 )
 
 
+_TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
+_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+
+
+def _omitted_part_placeholder(part_type: Any) -> tuple[str, str]:
+    """Return normalized type name and explicit placeholder for non-text parts."""
+    normalized = str(part_type).strip() if part_type is not None else ""
+    if not normalized:
+        normalized = "unknown"
+    if normalized in _IMAGE_PART_TYPES:
+        return normalized, "[image omitted: the Antigravity provider does not forward images]"
+    return normalized, f"[{normalized} content omitted: not supported by the Antigravity provider]"
+
+
+def _render_dict_part(item: dict[str, Any], omitted_types: list[str]) -> str:
+    item_type = item.get("type")
+    if isinstance(item_type, str):
+        if item_type in _TEXT_PART_TYPES:
+            return str(item.get("text") or "").strip()
+        if item_type in _IMAGE_PART_TYPES:
+            part_type, placeholder = _omitted_part_placeholder(item_type)
+            omitted_types.append(part_type)
+            return placeholder
+    if "text" in item:
+        return str(item.get("text") or "").strip()
+    if "content" in item:
+        return str(item.get("content") or "").strip()
+    if item_type is not None:
+        part_type, placeholder = _omitted_part_placeholder(item_type)
+        omitted_types.append(part_type)
+        return placeholder
+    if "image_url" in item or "image" in item:
+        part_type, placeholder = _omitted_part_placeholder("image_url")
+        omitted_types.append(part_type)
+        return placeholder
+    return ""
+
+
 def _render_message_content(content: Any) -> str:
     """Normalize multimodal or structured message content into a string."""
     if content is None:
         return ""
+    omitted_types: list[str] = []
     if isinstance(content, dict):
-        if "text" in content:
-            return str(content.get("text") or "").strip()
-        return str(content.get("content") or "").strip()
-    if isinstance(content, list):
+        result = _render_dict_part(content, omitted_types)
+    elif isinstance(content, list):
         parts = []
         for item in content:
             if isinstance(item, str):
                 parts.append(item.strip())
             elif isinstance(item, dict):
-                if item.get("type") == "text":
-                    parts.append(str(item.get("text") or "").strip())
-                elif "content" in item:
-                    parts.append(str(item.get("content") or "").strip())
-        return "\n".join(p for p in parts if p).strip()
-    return str(content).strip()
+                parts.append(_render_dict_part(item, omitted_types))
+        result = "\n".join(p for p in parts if p).strip()
+    else:
+        result = str(content).strip()
+    if omitted_types:
+        logger.warning(
+            "Antigravity provider omitted unsupported non-text content part(s): %s",
+            ", ".join(dict.fromkeys(omitted_types)),
+        )
+    return result
 
 
 def _within_prompt_budget(text: str, max_chars: int, max_bytes: int) -> bool:

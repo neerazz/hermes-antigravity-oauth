@@ -279,7 +279,7 @@ antigravity_profile = AntigravityOAuthProfile(
     process_args_env_var="ANTIGRAVITY_ARGS",
     default_aux_model="",
     fallback_models=_FALLBACK_MODELS,
-    supports_vision=True,
+    supports_vision=False,  # agy headless only accepts text; let Hermes route vision to the auxiliary vision model
     classify_api_error=_classify_antigravity_error,
     auth_handler=antigravity_auth_handler,
 )

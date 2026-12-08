@@ -27,6 +27,20 @@ try:
 except ImportError:  # flat source tree under test
     from models import _CLI_EFFORTS, _FALLBACK_MODELS, _normalize_effort, supports_effort_flag
 
+# Bind submodules now, while this package is importable. Hermes loads a $HERMES_HOME plugin from a
+# frozen snapshot under a generated module name and later drops that name and/or the snapshot, so a
+# relative import run lazily inside a hook fails with "No module named '<generated>.client'".
+try:
+    from . import auth as _agy_auth
+    from . import client as _agy_client
+    from . import live_reasoning as _agy_live_reasoning
+    from . import usage as _agy_usage
+except ImportError:  # flat source tree under test
+    import auth as _agy_auth  # type: ignore[no-redef]
+    import client as _agy_client  # type: ignore[no-redef]
+    import live_reasoning as _agy_live_reasoning  # type: ignore[no-redef]
+    import usage as _agy_usage  # type: ignore[no-redef]
+
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*")
 _TABLE_HEADERS = {"id", "model", "model id", "model_id"}
 _DIAGNOSTIC_IDS = {"error", "warning", "failed", "failure"}
@@ -75,17 +89,11 @@ class AntigravityOAuthProfile(ProviderProfile):
 
     def create_client(self, **client_kwargs: Any) -> Any:
         """Create the Antigravity client facade."""
-        from .client import AntigravityClient
-
-        return AntigravityClient(**client_kwargs)
+        return _agy_client.AntigravityClient(**client_kwargs)
 
     def setup_status(self, **kwargs: Any) -> dict[str, Any] | None:
         """Gate for `hermes model`: agy present + signed in; offers agy's own login when not."""
-        try:
-            from .auth import probe
-        except ImportError:
-            from auth import probe
-        return probe()
+        return _agy_auth.probe()
 
     def supported_reasoning_efforts(
         self, model: str | None
@@ -108,8 +116,7 @@ class AntigravityOAuthProfile(ProviderProfile):
         top_level: dict[str, Any] = {}
         session_id = context.get("session_id")
         if isinstance(session_id, str) and session_id:
-            from .live_reasoning import ensure_registered
-            ensure_registered()
+            _agy_live_reasoning.ensure_registered()
             top_level["_agy_session_id"] = session_id
         if not supports_effort_flag(model):
             return {}, top_level
@@ -136,14 +143,7 @@ class AntigravityOAuthProfile(ProviderProfile):
         No static catalog or plugin-owned cache is used.
         """
         try:
-            from .client import resolve_agy_command
-        except ImportError:
-            # Loaded outside a package (e.g. a flat source tree under test):
-            # the absolute name is the same module.
-            from client import resolve_agy_command
-
-        try:
-            cmd = resolve_agy_command()
+            cmd = _agy_client.resolve_agy_command()
             res = subprocess.run(
                 [cmd, "models"],
                 capture_output=True,
@@ -164,12 +164,7 @@ class AntigravityOAuthProfile(ProviderProfile):
         self, *, base_url: str | None = None, api_key: str | None = None
     ) -> AccountUsageSnapshot | None:
         """`/usage` hook: weekly quota windows reported by `agy -p /usage`, or None."""
-        try:
-            from .usage import fetch_usage_report
-        except ImportError:  # flat source tree under test
-            from usage import fetch_usage_report
-
-        report = fetch_usage_report()
+        report = _agy_usage.fetch_usage_report()
         if report is None:
             return None
         from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
@@ -259,10 +254,7 @@ def _classify_antigravity_error(
     return None
 
 
-try:
-    from .auth import antigravity_auth_handler
-except ImportError:  # flat source tree under test
-    from auth import antigravity_auth_handler
+antigravity_auth_handler = _agy_auth.antigravity_auth_handler
 
 antigravity_profile = AntigravityOAuthProfile(
     name="antigravity-oauth",
@@ -289,5 +281,4 @@ register_provider(antigravity_profile)
 
 def register(ctx):
     """Optional general-plugin lifecycle entry point (provider discovery skips it)."""
-    from .live_reasoning import register as register_reasoning
-    return register_reasoning(ctx)
+    return _agy_live_reasoning.register(ctx)

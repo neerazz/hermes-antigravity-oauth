@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 # Add plugin parent dir to sys.path
@@ -72,6 +73,51 @@ def _mock_inherited_config(effort):
     setattr(config, "load_config_readonly", load_config)
     with patch.dict(sys.modules, {"hermes_cli.config": config}):
         yield load_config
+
+
+class _KilledProc:
+    """Popen stand-in whose exit code turns NONZERO once it is terminated.
+
+    A real agy process killed by ``terminate_process`` does not exit 0: SIGTERM
+    reports -15 here and Windows' ``taskkill /F /T`` reports 1. A mock whose
+    ``poll()`` keeps returning None therefore hides the post-loop exit-code
+    raise that used to turn a deliberate native-tool neutralization into
+    "worker process exited with return code 1". This stand-in reproduces the
+    exit code the real process produces.
+    """
+
+    def __init__(self, lines, exit_code=1):
+        self._lines = [f"{line}\n" for line in lines]
+        self.exit_code = exit_code
+        self.terminated = False
+        self.killed = False
+        self.stdout = self
+        self.stdin = io.StringIO()
+        self.stderr = io.StringIO("")
+
+    def readline(self):
+        return self._lines.pop(0) if self._lines else ""
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return self.poll()
+
+    def poll(self):
+        return self.exit_code if (self.terminated or self.killed) else None
+
+
+def _tool_calls_of(chunks):
+    return [
+        call
+        for chunk in chunks
+        for choice in getattr(chunk, "choices", [])
+        for call in (getattr(choice.delta, "tool_calls", None) or [])
+    ]
 
 
 class AntigravityPluginTests(unittest.TestCase):
@@ -879,6 +925,167 @@ class AntigravityPluginTests(unittest.TestCase):
             )
             chunks = list(stream)
             mock_term.assert_called_once_with(mock_proc)
+
+    def test_agy_rejected_native_write_file_logs_why_it_was_neutralized(self):
+        """The 2026-11-30 production shape: agy drops ``parameters`` when its own
+        schema rejects the model's Hermes-shaped arguments. The neutralization log
+        must name that reason instead of leaving the 21 lost write_file turns
+        unexplained."""
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = AntigravityClient(cwd=tmp_dir.name)
+        self.addCleanup(client.close)
+        secret = "CANARY-4f8c21"
+        fake_events = [
+            json.dumps({"event": "init", "conversation_id": "test-rejected-conv"}),
+            # Live-verified shape: no "parameters" key at all, then a state=ERROR step
+            # carrying agy's schema complaint (which must never reach the log).
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 2, "state": "ACTIVE", "step_type": "tool",
+                "tool_name": "write_file", "tool_info": {"name": "write_file"}}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 2, "state": "ERROR", "step_type": "tool",
+                "tool_name": "write_file",
+                "tool_info": {"name": "write_file",
+                              "error": {"message": f"invalid arguments: {secret}"}}}}),
+        ]
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None
+        mock_proc.stdout.readline.side_effect = [f"{line}\n" for line in fake_events] + [""]
+        mock_proc.stdin = MagicMock()
+        tools = [{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}}]
+
+        with patch("subprocess.Popen", return_value=mock_proc), \
+                patch.object(client, "_terminate_process"), \
+                patch("stream.logger.warning") as warn:
+            chunks = list(client.chat.completions.create(
+                model="gemini-3.8-flash", tools=tools,
+                messages=[{"role": "user", "content": "hi"}], stream=True))
+        fmt, *args = warn.call_args[0]
+        rendered = fmt % tuple(args)
+        self.assertEqual(args[0], "write_file")
+        self.assertEqual(args[1], "missing_parameters")
+        self.assertIn("neutralizing to prevent host execution", rendered)
+        self.assertNotIn(secret, rendered)
+        calls = [tc for ch in chunks for tc in (ch.choices[0].delta.tool_calls or [])]
+        self.assertEqual(calls, [], "nothing is re-issued when agy sent no arguments")
+
+    def test_native_tool_neutralization_oneshot_nonzero_exit_is_empty_completion(self):
+        """Oneshot branch: neutralization must not surface a killed process' exit code.
+
+        The process is terminated ON PURPOSE when agy invokes a native tool that
+        cannot be re-issued to Hermes. Its nonzero exit code (1 here, -15 for
+        SIGTERM in production) is the expected consequence of that teardown, so
+        the post-loop exit-code check must not read it as a crash: the turn ends
+        as an empty completion and the model gets to decide again.
+        """
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = AntigravityClient(cwd=tmp_dir.name)
+        self.addCleanup(client.close)
+        proc = _KilledProc(
+            [
+                json.dumps({"event": "init", "conversation_id": "test-sec-oneshot"}),
+                # `browser_*` is native to agy and has no Hermes mapping, so
+                # translate() returns None and the step is neutralized.
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "browser_click_element"}}),
+            ]
+        )
+        # Hold the worker request lock so create() falls back to the ONESHOT
+        # path -- the exact branch this test pins.
+        self.assertTrue(client._worker_lock.acquire(blocking=False))
+        self.addCleanup(client._worker_lock.release)
+
+        with patch("subprocess.Popen", return_value=proc):
+            stream = client.chat.completions.create(
+                model="gemini-3.8-flash",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+            chunks = list(stream)  # must not raise
+
+        self.assertTrue(proc.terminated, "neutralization must terminate the process")
+        self.assertEqual(_tool_calls_of(chunks), [], "unmappable native tool yields no tool calls")
+        self.assertIn(
+            "stop",
+            [c.choices[0].finish_reason for c in chunks if c.choices],
+            "a neutralized turn must still emit a finish chunk",
+        )
+
+    def test_oneshot_nonzero_exit_without_neutralization_still_fails(self):
+        """The neutralization exemption must not swallow a genuine crash.
+
+        Same exit code 1, same empty output, but NO neutralized tool step: this
+        is agy dying on its own, and the turn has to fail with the exit-code
+        message instead of being sealed as an empty completion.
+        """
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = AntigravityClient(cwd=tmp_dir.name)
+        self.addCleanup(client.close)
+        proc = MagicMock()
+        proc.stdout.readline.side_effect = [
+            json.dumps({"event": "init", "conversation_id": "test-crashed"}) + "\n",
+            "",
+        ]
+        proc.poll.return_value = 1
+        # A real dead process' stderr is empty text; a bare MagicMock would be
+        # truthy and its repr would become the error detail.
+        proc.stderr = io.StringIO("")
+        # Hold the worker request lock so create() takes the ONESHOT path.
+        self.assertTrue(client._worker_lock.acquire(blocking=False))
+        self.addCleanup(client._worker_lock.release)
+
+        with patch("subprocess.Popen", return_value=proc):
+            stream = client.chat.completions.create(
+                model="gemini-3.8-flash",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                list(stream)
+
+        self.assertIn("Antigravity execution failed", str(ctx.exception))
+        self.assertIn("return code 1", str(ctx.exception))
+
+    def test_native_tool_neutralization_worker_nonzero_exit_is_empty_completion(self):
+        """Worker branch: same deal, with close() going through _terminate_worker().
+
+        Here poll() is read AFTER the worker was terminated on purpose, so the
+        observed nonzero code is the teardown's own doing. It must not be
+        reported as "worker process exited with return code 1".
+        """
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = AntigravityClient(cwd=tmp_dir.name)
+        self.addCleanup(client.close)
+        proc: Any = _KilledProc(
+            [
+                json.dumps({"event": "init", "conversation_id": "test-sec-worker"}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "browser_click_element"}}),
+            ]
+        )
+        client._worker_proc = proc
+        stream = AntigravityStream(
+            proc=proc,
+            client=client,
+            model="gemini-3.8-flash",
+            timeout=30.0,
+            is_worker=True,
+            messages=[{"role": "user", "content": "hi"}],
+            usage_baseline={},
+        )
+
+        chunks = list(stream)  # must not raise
+
+        self.assertTrue(proc.terminated, "neutralization must terminate the worker")
+        self.assertIsNone(client._worker_proc, "the killed worker must not stay attached")
+        self.assertEqual(_tool_calls_of(chunks), [], "unmappable native tool yields no tool calls")
+        self.assertIn(
+            "stop",
+            [c.choices[0].finish_reason for c in chunks if c.choices],
+            "a neutralized turn must still emit a finish chunk",
+        )
 
     def test_temp_directory_isolation_and_cleanup(self):
         client = AntigravityClient()

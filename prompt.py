@@ -16,13 +16,14 @@ _ROLE_LABELS = {
 
 _PROMPT_PREAMBLE = (
     "You are being used strictly as an LLM inference backend for Hermes Agent.",
-    "You do not possess any local execution tools in this mode. You MUST NOT attempt to invoke native agent tools (such as run_command, write_to_file, view_file, etc.).",
+    "You do not possess any local execution tools in this mode. You MUST NOT attempt to invoke native agent tools (such as run_command, write_file, edit_file, read_file, write_to_file, view_file, etc.).",
     "All tool executions and filesystem interactions are performed exclusively by Hermes Agent.",
     "IMPORTANT INSTRUCTIONS FOR TOOLS:",
     "- If you need to call a tool, emit ONLY <tool_call>{...}</tool_call> blocks in your text output.",
     "- Each tool call must be a JSON object containing 'id', 'type': 'function', and 'function': {'name': '...', 'arguments': '...'}.",
     "- 'arguments' must be a JSON-encoded string containing the function arguments.",
     "- Do NOT execute local shell commands or file operations directly; only output <tool_call> tags so Hermes can execute them safely.",
+    "- This applies to ALL file reads, edits, and writes — even large files or full rewrites: ALWAYS emit a <tool_call> block (using write_file, patch, or execute_code) and NEVER call agy's native write_file/edit_file/read_file tools (their payloads are dropped or truncated by the harness).",
     "- NEVER simulate or hallucinate Tool Results (e.g. 'Tool Result (...):'). Hermes Agent executes tools externally and will supply real results in subsequent turns.",
     "- After emitting tool calls, STOP generating immediately. Do NOT generate results, execution output, or commentary after tool calls.",
     "- If no tool is needed, respond naturally with standard text.",

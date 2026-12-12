@@ -50,7 +50,7 @@ The private HOME isolates workspace/session state, **not credentials or OS acces
 
 ## Known issues
 
-- Requests can fail with `RESOURCE_EXHAUSTED (429)` after 2 to 3 minutes while quota remains. Google rejects the request on its side ([#27](https://github.com/neerazz/hermes-antigravity-oauth/issues/27)).
+- Requests can fail with `RESOURCE_EXHAUSTED (429)` after 2 to 3 minutes while quota remains. Google rejects the request on its side ([#27](https://github.com/neerazz/hermes-antigravity-oauth/issues/27)). Setting `ANTIGRAVITY_WORKSPACE_RULES=0` in `~/.hermes/.env` (and restarting `hermes-gateway` if active) avoids the `GEMINI.md` path.
 - agy 1.4 and newer renamed its file tools, and the plugin does not bridge the new names yet ([#19](https://github.com/neerazz/hermes-antigravity-oauth/issues/19)).
 - `/usage` needs agy 1.1.11 or newer.
 - On Windows, a hung `/usage` call is cleaned up only with Hermes 0.21.4+ and `psutil` installed. Without them, an agy child process can keep running.
@@ -88,7 +88,7 @@ The unscoped `npx hermes-antigravity-oauth` remains the recommended route and ne
 | Env var | Default | Purpose |
 |---|---|---|
 | `ANTIGRAVITY_COMMAND` | `agy` | Path to the agy binary |
-| `ANTIGRAVITY_WORKSPACE_RULES` | `1` | `0` sends SOUL and system instructions inline instead of `GEMINI.md` |
+| `ANTIGRAVITY_WORKSPACE_RULES` | `1` | `0` sends SOUL and system instructions inline instead of `GEMINI.md` (set in `~/.hermes/.env` and restart `hermes-gateway` if active) |
 | `ANTIGRAVITY_CONTEXT_LENGTH` | unset | Override Hermes' context metadata ([details](docs/internals.md#context-metadata-and-serving-limits)) |
 
 ## Contribute and release

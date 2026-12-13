@@ -88,7 +88,7 @@ The unscoped `npx hermes-antigravity-oauth` remains the recommended route and ne
 | Env var | Default | Purpose |
 |---|---|---|
 | `ANTIGRAVITY_COMMAND` | `agy` | Path to the agy binary |
-| `ANTIGRAVITY_WORKSPACE_RULES` | `1` | `0` sends SOUL and system instructions inline instead of `GEMINI.md` |
+| `ANTIGRAVITY_WORKSPACE_RULES` | `0` | `1` writes SOUL and system instructions to `GEMINI.md`; `0` (default) sends them inline instead. The file channel is rejected by Google on some content with a false 429 ([#27](https://github.com/neerazz/hermes-antigravity-oauth/issues/27)) |
 | `ANTIGRAVITY_CONTEXT_LENGTH` | unset | Override Hermes' context metadata ([details](docs/internals.md#context-metadata-and-serving-limits)) |
 
 ## Contribute and release

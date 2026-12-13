@@ -23,7 +23,13 @@ _SOUL_PROBE_CHARS = 240
 
 
 def rules_enabled() -> bool:
-    return os.getenv("ANTIGRAVITY_WORKSPACE_RULES", "1").strip().lower() not in {"0", "false", "no", "off"}
+    # Default OFF: writing the rules into the workspace GEMINI.md is
+    # rejected by Google's backend on some content with a misleading
+    # RESOURCE_EXHAUSTED (429) even when quota remains (#27). Inlining
+    # the same rules into the prompt is accepted. Verified end-to-end
+    # on agy 1.5.30 / gemini-4-hydrogen-low. Set
+    # ANTIGRAVITY_WORKSPACE_RULES=1 to restore the GEMINI.md channel.
+    return os.getenv("ANTIGRAVITY_WORKSPACE_RULES", "0").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def hermes_soul_path() -> Path:

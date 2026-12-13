@@ -23,7 +23,11 @@ AGY_MARKER_BASE_URL = "agy://local"
 # authenticate (size > 10) a token that agy 1.2 ignores. Legacy-only 1.1
 # users are unaffected: the new file simply does not exist and the scan
 # falls through to the legacy name.
-_TOKEN_FILENAMES = ("jetski-standalone-oauth-token", "antigravity-oauth-token")
+_TOKEN_FILENAMES = (
+    "antigravity-oauth-token-unified",
+    "jetski-standalone-oauth-token",
+    "antigravity-oauth-token",
+)
 
 
 def _is_existing_file(path: str | Path) -> bool:
@@ -503,6 +507,31 @@ def is_authenticated() -> bool:
         return False
 
 
+def _companion_token_paths(real_token: Path) -> list[Path]:
+    """Sibling OAuth token artifacts for the resolved token.
+
+    agy 1.5+ splits a login into ``antigravity-oauth-token-unified`` and a
+    ``-unified-session`` companion (which may be zero bytes but is still
+    required). Without every sibling present inside the isolated HOME, agy
+    reports "Please sign in" even when the unified token resolves. Link every
+    sibling that shares the resolved file's basename stem so future companion
+    files are picked up automatically.
+    """
+    parent = real_token.parent
+    stem = real_token.name
+    companions: list[Path] = []
+    try:
+        for p in sorted(parent.iterdir()):
+            name = p.name
+            if p == real_token or not name.startswith(stem):
+                continue
+            if p.is_file():
+                companions.append(p)
+    except OSError:
+        pass
+    return companions
+
+
 def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
     """Create isolated HOME inside cwd and link authentic oauth token."""
     isolated_home = Path(cwd) / "home"
@@ -510,22 +539,25 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
     isolated_gemini_dir.mkdir(parents=True, exist_ok=True)
 
     real_token = resolve_real_token_path()
+    real_tokens: list[Path] = []
     if real_token and _is_existing_file(real_token):
+        real_tokens.append(real_token)
+        real_tokens.extend(_companion_token_paths(real_token))
+    resolved_names = {p.name for p in real_tokens}
+    for stale_name in _TOKEN_FILENAMES:
+        if stale_name in resolved_names:
+            continue
         # Reused cwd: a previous run may have selected the OTHER known
         # basename (e.g. a pre-upgrade agy1.1 run linked
         # antigravity-oauth-token). Such a leftover link would linger next
         # to the fresh one, so drop it — but only if it is a symlink we
         # created; never unlink a real file that could be user data.
-        for stale_name in _TOKEN_FILENAMES:
-            if stale_name == real_token.name:
-                continue
-            stale_link = isolated_gemini_dir / stale_name
-            if os.path.islink(stale_link):
-                with contextlib.suppress(OSError):
-                    stale_link.unlink()
-        # Preserve the selected basename so the agy1.2 filename keeps
-        # working inside the isolated home (zero secret parsing).
-        isolated_token = isolated_gemini_dir / real_token.name
+        stale_link = isolated_gemini_dir / stale_name
+        if os.path.islink(stale_link):
+            with contextlib.suppress(OSError):
+                stale_link.unlink()
+    for real in real_tokens:
+        isolated_token = isolated_gemini_dir / real.name
         # Reused cwd: the link under the selected basename may itself be a
         # leftover pointing at a previous run's source. If that source is
         # stale but still present, the exists() guard below would skip
@@ -543,19 +575,19 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
         # echoes ANTIGRAVITY_CONFIG_DIR verbatim and cwd is caller-supplied,
         # so either side can be relative, and symlinked parents would make
         # one file alias two spellings past a raw comparison.
-        is_resolved_source = isolated_token.resolve() == real_token.resolve()
+        is_resolved_source = isolated_token.resolve() == real.resolve()
         if not is_resolved_source and os.path.islink(isolated_token):
             with contextlib.suppress(OSError):
                 isolated_token.unlink()
         if not isolated_token.exists():
             try:
-                os.symlink(real_token, isolated_token)
+                os.symlink(real, isolated_token)
             except OSError:
                 try:
-                    os.link(real_token, isolated_token)
+                    os.link(real, isolated_token)
                 except OSError:
                     with contextlib.suppress(OSError):
-                        shutil.copy2(real_token, isolated_token)
+                        shutil.copy2(real, isolated_token)
 
     _link_macos_keychains(isolated_home)
     return isolated_home, isolated_gemini_dir

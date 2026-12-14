@@ -42,6 +42,7 @@ try:
     from .prompt import (
         _PROMPT_PREAMBLE,
         _ROLE_LABELS,
+        _reject_images,
         _format_delta_prompt,
         _format_messages_as_prompt,
         _longest_tool_call_prefix_match,
@@ -50,7 +51,8 @@ try:
         _render_message_content,
     )
     from .thinking import ThinkingReader
-    from .stream import AntigravityStream, collect_stream_completion
+    from .stream import AntigravityStream, collect_stream_completion, _AwaitableCompletion
+    from . import acp_vision
     from . import soul as _soul
 except ImportError:
     from models import (
@@ -73,6 +75,7 @@ except ImportError:
     from prompt import (
         _PROMPT_PREAMBLE,
         _ROLE_LABELS,
+        _reject_images,
         _format_delta_prompt,
         _format_messages_as_prompt,
         _longest_tool_call_prefix_match,
@@ -81,7 +84,8 @@ except ImportError:
         _render_message_content,
     )
     from thinking import ThinkingReader
-    from stream import AntigravityStream, collect_stream_completion
+    from stream import AntigravityStream, collect_stream_completion, _AwaitableCompletion
+    import acp_vision
     import soul as _soul
 
 logger = logging.getLogger(__name__)
@@ -590,6 +594,10 @@ class AntigravityClient:
         if self.is_closed:
             raise RuntimeError("AntigravityClient is closed.")
 
+        messages_list = list(messages or [])
+        blocks = None if tools else acp_vision.image_prompt(messages_list)
+        if blocks is None:
+            _reject_images(messages_list)
         if not is_authenticated():
             raise RuntimeError(
                 "Antigravity CLI is not authenticated. Please run 'agy' in your terminal "
@@ -598,7 +606,13 @@ class AntigravityClient:
 
         effort_param = reasoning_effort or extra_kwargs.get("reasoning_effort")
         resolved_model, effort = self._resolve_model_and_effort(model, effort_param)
-        messages_list = list(messages or [])
+        effective_timeout = (
+            float(timeout)
+            if isinstance(timeout, (int, float)) and timeout > 0
+            else _DEFAULT_TIMEOUT_SECONDS
+        )
+        if blocks is not None:
+            return acp_vision.complete(self, resolved_model, blocks, effective_timeout, _AwaitableCompletion)
         reasoning_emitter = None
         if not stream:
             try:
@@ -608,12 +622,6 @@ class AntigravityClient:
             reasoning_emitter = collector_emitter(
                 extra_kwargs.get("_agy_session_id"), extra_kwargs.get("_agy_request_token"), client=self
             )
-        effective_timeout = (
-            float(timeout)
-            if isinstance(timeout, (int, float)) and timeout > 0
-            else _DEFAULT_TIMEOUT_SECONDS
-        )
-
         worker_acquired = self._worker_lock.acquire(blocking=False)
         if worker_acquired:
             try:

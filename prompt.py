@@ -33,8 +33,24 @@ _TOOL_CALL_PREFIXES = tuple(
 )
 
 
+def _reject_images(content: Any) -> None:
+    """Reject image blocks before flattening or truncating; never echo private URLs."""
+    if isinstance(content, (list, tuple)):
+        for part in content:
+            _reject_images(part)
+    elif isinstance(content, dict):
+        if content.get("type") in ("image_url", "input_image", "image") or "image_url" in content:
+            raise ValueError(
+                "antigravity-oauth: agy chat input is text-only. "
+                "Use vision_analyze with a vision-capable auxiliary.vision.provider."
+            )
+        if "content" in content:
+            _reject_images(content["content"])
+
+
 def _render_message_content(content: Any) -> str:
     """Normalize multimodal or structured message content into a string."""
+    _reject_images(content)
     if content is None:
         return ""
     if isinstance(content, dict):

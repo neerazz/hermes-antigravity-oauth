@@ -24,6 +24,15 @@ AGY_MARKER_BASE_URL = "agy://local"
 # users are unaffected: the new file simply does not exist and the scan
 # falls through to the legacy name.
 _TOKEN_FILENAMES = ("jetski-standalone-oauth-token", "antigravity-oauth-token")
+# agy >= 1.6 keeps its login in the OS credential store under the account
+# "antigravity-unified" and drops this zero-byte marker in ~/.gemini. Without
+# the marker the CLI treats the credential as absent: under the isolated HOME
+# it reports "You are not logged into Antigravity" and, in print mode, starts
+# an interactive OAuth flow that opens a browser tab on every call (verified
+# live on Windows, agy 1.6.0). The file carries no secret.
+_UNIFIED_SESSION_MARKER = "antigravity-unified-session"
+# Credential Manager targets agy uses on Windows, newest first.
+_WINDOWS_CREDENTIAL_TARGETS = ("gemini:antigravity-unified", "gemini:antigravity")
 
 
 def _is_existing_file(path: str | Path) -> bool:
@@ -148,20 +157,38 @@ def resolve_real_token_path() -> Path | None:
     return None
 
 
+def _cmdkey_lists_target(stdout: bytes, target: bytes) -> bool:
+    """True if cmdkey's listing has an entry line naming ``target``.
+
+    cmdkey echoes the requested filter in a localized header that ends with
+    ``<target>:`` even when nothing is stored ("Currently stored credentials
+    for gemini:antigravity:" / "* NONE *"), so that header line never counts.
+    """
+    for line in stdout.lower().splitlines():
+        line = line.rstrip()
+        if target in line and not line.endswith(target + b":"):
+            return True
+    return False
+
+
 def _windows_credential_present() -> bool:
     """True if agy's Windows Credential Manager entry exists.
 
-    On Windows agy stores its session in the Credential Manager
-    (target ``gemini:antigravity``) instead of an oauth token file. `cmdkey /list`
-    prints only target metadata, never the secret.
+    On Windows agy stores its session in the Credential Manager instead of an
+    oauth token file: target ``gemini:antigravity`` up to agy 1.5 and
+    ``gemini:antigravity-unified`` from agy 1.6. `cmdkey /list` prints only
+    target metadata, never the secret.
     """
-    try:
-        # Bytes, not text: cmdkey prints in the console/OEM code page, so nothing is decoded.
-        out = subprocess.run(["cmdkey", "/list:gemini:antigravity"], capture_output=True, timeout=3, check=False)
-    except (OSError, subprocess.SubprocessError):  # missing cmdkey, TimeoutExpired
-        return False
-    # Fail closed on a failing cmdkey; the listed target keeps the casing it was stored with.
-    return out.returncode == 0 and b"gemini:antigravity" in (out.stdout or b"").lower()
+    for target in _WINDOWS_CREDENTIAL_TARGETS:
+        try:
+            # Bytes, not text: cmdkey prints in the console/OEM code page, so nothing is decoded.
+            out = subprocess.run(["cmdkey", f"/list:{target}"], capture_output=True, timeout=3, check=False)
+        except (OSError, subprocess.SubprocessError):  # missing cmdkey, TimeoutExpired
+            continue
+        # Fail closed on a failing cmdkey; the listed target keeps the casing it was stored with.
+        if out.returncode == 0 and _cmdkey_lists_target(out.stdout or b"", target.encode("ascii")):
+            return True
+    return False
 
 
 # Ground truth for agy's Linux credential: the reporter's sanitized live dump
@@ -557,8 +584,39 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
                     with contextlib.suppress(OSError):
                         shutil.copy2(real_token, isolated_token)
 
+    _link_unified_session_marker(isolated_home)
     _link_macos_keychains(isolated_home)
     return isolated_home, isolated_gemini_dir
+
+
+def _link_unified_session_marker(isolated_home: Path) -> None:
+    """Expose agy's ``~/.gemini/antigravity-unified-session`` marker inside the isolated HOME.
+
+    See ``_UNIFIED_SESSION_MARKER``. Same link chain as the token
+    (symlink -> hardlink -> copy). Skipped when ANTIGRAVITY_CONFIG_DIR is set
+    (explicit token directory) or when the user has no marker.
+    """
+    if os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip():
+        return
+    real_marker = Path.home() / ".gemini" / _UNIFIED_SESSION_MARKER
+    if not _is_existing_file(real_marker):
+        return
+    isolated_marker = isolated_home / ".gemini" / _UNIFIED_SESSION_MARKER
+    if isolated_marker.resolve() == real_marker.resolve():
+        return
+    if os.path.islink(isolated_marker):
+        with contextlib.suppress(OSError):
+            isolated_marker.unlink()
+    if isolated_marker.exists():
+        return
+    try:
+        os.symlink(real_marker, isolated_marker)
+    except OSError:
+        try:
+            os.link(real_marker, isolated_marker)
+        except OSError:
+            with contextlib.suppress(OSError):
+                shutil.copy2(real_marker, isolated_marker)
 
 
 def _link_macos_keychains(isolated_home: Path) -> None:

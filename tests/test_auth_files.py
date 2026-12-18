@@ -135,6 +135,40 @@ class AuthFileCompatibilityTests(unittest.TestCase):
                 self.assertTrue((gemini_dir / LEGACY_NAME).exists())
                 self.assertFalse((gemini_dir / NEW_NAME).exists())
 
+    def test_isolated_home_exposes_unified_session_marker(self):
+        # agy >= 1.6 needs ~/.gemini/antigravity-unified-session next to its
+        # OS-store credential; without it the isolated child starts a browser login.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            marker = Path(home) / ".gemini" / "antigravity-unified-session"
+            marker.parent.mkdir(parents=True)
+            marker.write_bytes(b"")
+            with patch("process.resolve_real_token_path", return_value=None), \
+                    patch("process.Path.home", return_value=Path(home)), \
+                    patch.dict(os.environ, {"ANTIGRAVITY_CONFIG_DIR": ""}):
+                isolated_home, _ = setup_isolated_home(tmp)
+                self.assertTrue((isolated_home / ".gemini" / "antigravity-unified-session").is_file())
+                # Reused cwd: a second setup keeps exactly one usable marker.
+                isolated_home, _ = setup_isolated_home(tmp)
+                self.assertTrue((isolated_home / ".gemini" / "antigravity-unified-session").is_file())
+
+    def test_isolated_home_without_marker_or_with_explicit_dir_adds_none(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            with patch("process.resolve_real_token_path", return_value=None), \
+                    patch("process.Path.home", return_value=Path(home)), \
+                    patch.dict(os.environ, {"ANTIGRAVITY_CONFIG_DIR": ""}):
+                isolated_home, _ = setup_isolated_home(tmp)
+                self.assertFalse((isolated_home / ".gemini" / "antigravity-unified-session").exists())
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as explicit:
+            marker = Path(home) / ".gemini" / "antigravity-unified-session"
+            marker.parent.mkdir(parents=True)
+            marker.write_bytes(b"")
+            with patch("process.resolve_real_token_path", return_value=None), \
+                    patch("process.Path.home", return_value=Path(home)), \
+                    patch.dict(os.environ, {"ANTIGRAVITY_CONFIG_DIR": explicit}):
+                isolated_home, _ = setup_isolated_home(tmp)
+                self.assertFalse((isolated_home / ".gemini" / "antigravity-unified-session").exists())
+
     def test_isolated_home_preserves_new_basename(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as src_dir:
             src = _write_token(Path(src_dir) / NEW_NAME)

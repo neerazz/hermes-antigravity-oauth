@@ -236,6 +236,34 @@ class AntigravityPluginTests(unittest.TestCase):
                     self.assertFalse(call.get("text") or call.get("encoding") or call.get("universal_newlines"))
                     self.assertLessEqual(call.get("timeout"), 3)
 
+    def test_auth_check_windows_unified_target_and_localized_header(self):
+        # agy 1.6 stores the session under gemini:antigravity-unified. cmdkey
+        # echoes the requested target in a localized header even when nothing
+        # is stored; that header must not count as a stored credential.
+        header_only = SimpleNamespace(
+            stdout=b"Credenciais atualmente armazenadas para gemini:antigravity:\r\r\n\r\r\n* NENHUM *\r\r\n",
+            returncode=0)
+        unified_header_only = SimpleNamespace(
+            stdout=b"Currently stored credentials for gemini:antigravity-unified:\r\n\r\n* NONE *\r\n",
+            returncode=0)
+        unified_entry = SimpleNamespace(
+            stdout=(b"Credenciais atualmente armazenadas para gemini:antigravity-unified:\r\r\n\r\r\n"
+                    b"    Destino: gemini:antigravity-unified\r\n    Tipo: Gen\x82rico \r\r\n"
+                    b"    Usu\xa0rio: antigravity-unified\r\r\n"),
+            returncode=0)
+        cases = [
+            ([unified_entry], True, ["cmdkey", "/list:gemini:antigravity-unified"]),
+            ([unified_header_only, header_only], False, ["cmdkey", "/list:gemini:antigravity"]),
+        ]
+        for results, expected, last_argv in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as home, \
+                    contextlib.ExitStack() as stack:
+                for ctx in self._windows_without_token_file(home):
+                    stack.enter_context(ctx)
+                with patch("process.subprocess.run", side_effect=results) as run:
+                    self.assertIs(is_authenticated(), expected)
+                    self.assertEqual(run.call_args.args[0], last_argv)
+
     def test_auth_check_explicit_dir_wins_over_windows_credential(self):
         # ANTIGRAVITY_CONFIG_DIR is an override: an empty explicit dir stays
         # unauthenticated even when the Credential Manager has an entry.
@@ -1932,7 +1960,8 @@ class AntigravityPluginTests(unittest.TestCase):
         client.close()
 
     def test_token_linking_fallback_chain(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp,                 patch("process.Path.home", return_value=Path(tmp) / "no-home"):
+            # Hermetic: the host's own ~/.gemini session marker must not add link calls.
             tmp_path = Path(tmp)
             token_src = tmp_path / "src_token"
             token_src.write_text("token-content-123456", encoding="utf-8")

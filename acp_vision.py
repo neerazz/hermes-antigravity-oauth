@@ -9,6 +9,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager, suppress
 from types import SimpleNamespace
@@ -87,7 +88,7 @@ def stop_group(proc):
 
 
 @contextmanager
-def managed_process(client, cwd, timeout):
+def managed_process(client, cwd, timeout, expired=None):
     # The owner must be able to cancel before removing its private HOME.
     env = {k: v for k, v in client._child_env().items() if not k.endswith('API_KEY')}
     args = [client._command, 'acp', '--stdio', '--sandbox', '--disable-telemetry',
@@ -99,7 +100,11 @@ def managed_process(client, cwd, timeout):
                                 stderr=subprocess.DEVNULL, text=True, encoding='utf-8', **_own_process_group())
         client._active_processes.add(proc)
     # ACP's request deadline covers reads but not a write blocked on a full pipe.
-    timer = threading.Timer(timeout, stop_group, args=(proc,))
+    def expire():
+        if expired is not None:
+            expired.set()
+        stop_group(proc)
+    timer = threading.Timer(timeout, expire)
     timer.daemon = True
     try:
         timer.start()
@@ -147,10 +152,60 @@ def describe(client, model, blocks, timeout):
 
     with tempfile.TemporaryDirectory(prefix='vision-', dir=client._cwd) as cwd:
         acp = VisionACP(acp_command=client._command, acp_cwd=cwd, acp_args=['acp'])
+        started = time.monotonic()
+        deadline = started + timeout
+        stage = 'startup'
+        class EmptyCatalog(RuntimeError):
+            pass
+
+        def tracked(method, *args, **kwargs):
+            nonlocal stage
+            stage = method
+            return request(method, *args, **kwargs)
+
         try:
-            with managed_process(client, cwd, timeout) as proc:
-                with acp._session(timeout, allow_file_requests=False) as (session, request):
-                    return request_image(session, request, model, blocks)
+            for attempt in (1, 2):
+                stage = 'startup'
+                expired = threading.Event()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('timed out')
+                try:
+                    with managed_process(client, cwd, remaining, expired) as proc:
+                        # Reserve time for one fresh handshake. Never resubmit an image.
+                        ready = threading.Event()
+                        def startup_limit(child=proc, done=ready, flag=expired):
+                            if not done.is_set():
+                                flag.set()
+                                stop_group(child)
+                        guard = threading.Timer(35, startup_limit)
+                        guard.daemon = True
+                        if attempt == 1 and remaining >= 60:
+                            guard.start()
+                        try:
+                            with acp._session(remaining, allow_file_requests=False) as (session, request):
+                                ready.set()
+                                guard.cancel()
+                                if guard.ident is not None:
+                                    guard.join()
+                                if expired.is_set():
+                                    raise TimeoutError('timed out')
+                                stage = 'catalog'
+                                if not (session.get('models') or {}).get('availableModels'):
+                                    raise EmptyCatalog('empty catalog')
+                                return request_image(session, tracked, model, blocks)
+                        finally:
+                            ready.set()
+                            guard.cancel()
+                            if guard.ident is not None:
+                                guard.join()
+                except (RuntimeError, OSError) as err:
+                    stalled = stage == 'startup' and (expired.is_set() or isinstance(err, TimeoutError))
+                    if (attempt == 2 or client.is_closed or deadline - time.monotonic() < 5
+                            or not (stalled or isinstance(err, EmptyCatalog))):
+                        raise
+                    logger.warning('ACP vision: retrying before image submission; stage=%s elapsed=%.2fs',
+                                   stage, time.monotonic() - started)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
             # Preserve resize signals without leaking vendor errors or user data.
             detail = str(exc).lower()
@@ -158,8 +213,12 @@ def describe(client, model, blocks, timeout):
                                                'not authenticated', 'not currently available in your location',
                                                'permission denied', 'timed out', 'tools are unavailable',
                                                'session/prompt', 'session/new', 'session/set_model',
-                                               'model not available', 'did not complete', 'exited early')
+                                               'model not available', 'did not complete', 'exited early',
+                                               'empty catalog', 'client closed')
                              if tag in detail), type(exc).__name__)
+            if expired.is_set() or isinstance(exc, TimeoutError):
+                category = 'timed out'
+            category += f' (stage={stage}, attempt={attempt}, elapsed={time.monotonic()-started:.2f}s)'
             logger.warning('Antigravity ACP vision failed: %s', category)
             raise RuntimeError(f'Antigravity ACP vision failed: {category}') from None
         finally:

@@ -136,6 +136,62 @@ class VisionTests(unittest.TestCase):
             reader.join(1)
             self.assertFalse(reader.is_alive())
 
+    def test_startup_recovery_and_deadline(self):
+        from acp_vision import describe
+        from contextlib import contextmanager
+        import types
+        self.client._lock = threading.RLock()
+        self.client._active_processes = set()
+        cases = ['empty', 'stall', 'missing', 'prompt', 'closed', 'crash']
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
+                self.client._cwd = d
+                calls = []
+                starts = []
+                class FakeACP:
+                    def __init__(self, **kw): pass
+                    def close(self): pass
+                    @contextmanager
+                    def _session(self, seconds, **kw):
+                        starts.append(seconds)
+                        if case == 'stall' and len(starts) == 1:
+                            raise TimeoutError('Timed out waiting for session/new')
+                        if case == 'closed':
+                            raise RuntimeError('Antigravity client closed')
+                        if case == 'crash':
+                            raise RuntimeError('process exited early: private')
+                        ids = ['exact']
+                        if case == 'empty' and len(starts) == 1: ids = []
+                        if case == 'missing': ids = ['different']
+                        def send(method, params, **kw):
+                            calls.append(method)
+                            if method == 'session/prompt':
+                                if case == 'prompt':
+                                    proc.expired.wait(2)
+                                    raise RuntimeError('process exited early: private')
+                                kw['text_parts'].append('readout')
+                                return {'stopReason': 'end_turn'}
+                        yield {'sessionId': 's', 'models': {'availableModels': [{'modelId': m} for m in ids]}}, send
+                proc = MagicMock()
+                proc.expired = threading.Event()
+                with patch.dict(sys.modules, {'agent.acp_client': types.SimpleNamespace(ACPClient=FakeACP)}), \
+                     patch('acp_vision.subprocess.Popen', return_value=proc), \
+                     patch('acp_vision.stop_group', side_effect=lambda p: p.expired.set()), \
+                     patch.object(self.client, '_terminate_process'):
+                    if case in ('empty', 'stall'):
+                        self.assertEqual(describe(self.client, 'exact', self.parts, 120), 'readout')
+                        self.assertEqual(len(starts), 2)
+                        self.assertEqual(calls.count('session/prompt'), 1)
+                        self.assertLess(starts[-1], 120)
+                    else:
+                        tag = {'missing':'model not available', 'prompt':'timed out.*session/prompt', 'closed':'closed', 'crash':'exited early'}[case]
+                        with self.assertRaisesRegex(RuntimeError, tag) as caught:
+                            describe(self.client, 'exact', self.parts, .08 if case == 'prompt' else 120)
+                        self.assertNotIn('private', str(caught.exception))
+                        self.assertEqual(len(starts), 1)
+                        self.assertEqual(calls.count('session/prompt'), int(case == 'prompt'))
+                    self.assertFalse(self.client._active_processes)
+
     def test_reject_server_actions(self):
         from acp_vision import reject_actions
         for method in ('session/request_permission', 'fs/read_text_file', 'fs/write_text_file'):

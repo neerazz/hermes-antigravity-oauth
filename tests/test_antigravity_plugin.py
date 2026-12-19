@@ -75,6 +75,36 @@ def _mock_inherited_config(effort):
 
 
 class AntigravityPluginTests(unittest.TestCase):
+    def test_text_only_provider(self):
+        profile = _pkg.antigravity_profile
+        self.assertFalse(profile.supports_vision)
+        self.assertFalse(getattr(profile, 'supports_vision_tool_messages', False))
+
+    def test_images_rejected_without_disclosing_payload(self):
+        from prompt import _format_delta_prompt
+
+        for url in ('data:image/png;base64,' + 'A' * 300000, 'https://example.invalid/private.png', '/private.png'):
+            image = {'type': 'image_url', 'image_url': {'url': url}}
+            parts = [{'type': 'text', 'text': 'describe'}, image]
+            for content in (image, parts, {'content': parts}):
+                with self.assertRaisesRegex(ValueError, 'text-only') as err:
+                    _render_message_content(content)
+                self.assertNotIn(url, str(err.exception))
+            for formatter in (_format_messages_as_prompt, _format_delta_prompt):
+                with self.assertRaisesRegex(ValueError, 'text-only'):
+                    formatter([{'role': 'tool', 'content': parts}])
+
+    def test_reject_image_before_worker_or_oneshot(self):
+        messages = [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': 'file:///private.png'}]}]
+        with AntigravityClient() as client, patch('client.subprocess.Popen') as spawn:
+            spawn.side_effect = AssertionError('unexpected agy process')
+            with self.assertRaisesRegex(ValueError, 'text-only'):
+                client.chat.completions.create(messages=messages)
+            with self.assertRaisesRegex(ValueError, 'text-only'):
+                client._run_oneshot_completion(model='test', effort=None, messages=messages,
+                                               timeout=1, tools=None, tool_choice=None, stream=False)
+            spawn.assert_not_called()
+
     def setUp(self):
         # The suite must not depend on host state. Three host facts leak in
         # otherwise: a real ~/.gemini auth token (present on a dev box, absent

@@ -48,6 +48,12 @@ The private HOME isolates workspace/session state, **not credentials or OS acces
 
 [Architecture and graph](docs/architecture.md) explains those boundaries. [Internals](docs/internals.md) covers exact model IDs, context limits and optional live reasoning. `/usage` and `hermes usage` report agy's model-group quota without a model turn.
 
+## Image analysis via ACP
+
+With an ACP-capable Hermes and `agy` (tested with 1.5.30), set `auxiliary.vision.provider` to `auto` and leave `auxiliary.vision.model` unset. When the main provider is `antigravity-oauth`, `vision_analyze` can use the same exact model ID through `agy acp`. This uses the signed-in agy plan, not a Gemini API key. An explicit auxiliary provider overrides this route.
+
+Hermes prepares local files or URLs as image data. Only standalone, tool-free user requests with text and inline PNG/JPEG/WebP/GIF data are supported (32 MiB aggregate encoded images). Images travel as ACP blocks, not text or file paths. The image call uses a fresh workspace, no MCP servers, and no client file approvals. It returns a single text answer; no tool execution or reasoning display is requested. The CLI owns its session state; workspace isolation is not an OS security boundary. The normal chat and tool-result transports remain text-only. A missing model or rejected image fails explicitly, rather than being silently dropped.
+
 ## Known issues
 
 - Requests can fail with `RESOURCE_EXHAUSTED (429)` after 2 to 3 minutes while quota remains. Google rejects the request on its side ([#27](https://github.com/neerazz/hermes-antigravity-oauth/issues/27)).

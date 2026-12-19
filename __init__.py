@@ -279,7 +279,9 @@ antigravity_profile = AntigravityOAuthProfile(
     process_args_env_var="ANTIGRAVITY_ARGS",
     default_aux_model="",
     fallback_models=_FALLBACK_MODELS,
-    supports_vision=True,
+    # agy 1.5.30 accepts only text blocks, even for multimodal models.
+    supports_vision=False,
+    supports_vision_tool_messages=False,
     classify_api_error=_classify_antigravity_error,
     auth_handler=antigravity_auth_handler,
 )

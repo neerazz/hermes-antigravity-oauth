@@ -424,11 +424,12 @@ def _linux_keyring_present() -> bool:
 
 
 # macOS: go-keyring's darwin backend shells out to /usr/bin/security and stores
-# a generic password with service "gemini" and account "antigravity" in the
-# login keychain (verified live against agy 1.2.11: `security
-# find-generic-password -s gemini -a antigravity` finds exactly that item, and
-# agy's cli.log reports "authenticated via keyring"). The absolute path is used
-# so a PATH entry cannot shadow the system binary.
+# a generic password with service "gemini" and an account whose name changed
+# across agy releases:
+#   - older agy: account "antigravity"
+#   - newer agy (unified token): account "antigravity-unified"
+# Both are probed so an upgraded agy is not misread as logged out. The absolute
+# path is used so a PATH entry cannot shadow the system binary.
 _SECURITY_BINARY = "/usr/bin/security"
 # Without -g or -w, find-generic-password prints only the item's attributes (to
 # stdout) and never the secret, so the probe never asks the keychain for the
@@ -449,6 +450,11 @@ _SECURITY_HIT_MARKERS = (
     b'"acct"<blob>="' + _KEYRING_USERNAME.encode() + b'"',
 )
 
+# Newer agy releases persist the keychain item under "antigravity-unified".
+# Account aliases are probed in order; the legacy one stays first so existing
+# behaviour and tests that pin _SECURITY_PROBE_ARGV are unchanged.
+_MACOS_ACCOUNT_ALIASES = (_KEYRING_USERNAME, "antigravity-unified")
+
 
 def _macos_keychain_present() -> bool:
     """True if agy's macOS keychain item exists.
@@ -459,20 +465,32 @@ def _macos_keychain_present() -> bool:
     found") reads as not authenticated. Uncached for the same reason as the
     Linux probe: a cached verdict would outlive a logout or block a fresh login.
     """
-    try:
-        out = subprocess.run(
-            list(_SECURITY_PROBE_ARGV),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=_KEYRING_PROBE_TIMEOUT_SECONDS,
-            check=False,
+    # Probe each known account name; the legacy pair is tried first so the
+    # default argv/markers (and tests pinning them) stay intact. A newer agy
+    # using "antigravity-unified" is caught by the second probe.
+    for account in _MACOS_ACCOUNT_ALIASES:
+        argv = list(_SECURITY_PROBE_ARGV)
+        argv[-1] = account
+        markers = tuple(
+            b'"acct"<blob>="' + account.encode() + b'"' if m == _SECURITY_HIT_MARKERS[1] else m
+            for m in _SECURITY_HIT_MARKERS
         )
-    except (OSError, subprocess.SubprocessError):  # missing binary, TimeoutExpired
-        return False
-    if out.returncode != 0:
-        return False
-    stdout = out.stdout or b""
-    return all(marker in stdout for marker in _SECURITY_HIT_MARKERS)
+        try:
+            out = subprocess.run(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=_KEYRING_PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):  # missing binary, TimeoutExpired
+            continue
+        if out.returncode != 0:
+            continue
+        stdout = out.stdout or b""
+        if all(marker in stdout for marker in markers):
+            return True
+    return False
 
 
 def is_authenticated() -> bool:

@@ -42,6 +42,7 @@ import process
 from process import is_authenticated, setup_isolated_home
 
 _EXPECTED_ARGV = ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity"]
+_EXPECTED_UNIFIED_ARGV = ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified"]
 
 # What `security find-generic-password -s gemini -a antigravity` prints on a
 # hit (sanitized; the real output lists more attributes, never the secret).
@@ -93,14 +94,33 @@ class KeychainProbeTests(unittest.TestCase):
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0], _EXPECTED_ARGV)
 
+    def test_unified_account_keychain_item_authenticates(self):
+        # Newer agy stores the keychain item under account "antigravity-unified".
+        unified_hit = _SECURITY_STDOUT_HIT.replace(
+            b'"acct"<blob>="antigravity"', b'"acct"<blob>="antigravity-unified"'
+        )
+        # First probe (legacy name) misses, second (unified) hits.
+        responses = [
+            _security_result(returncode=44),
+            _security_result(unified_hit),
+        ]
+        with _macos(), patch("process.subprocess.run", side_effect=responses) as run:
+            self.assertIs(is_authenticated(), True)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0], _EXPECTED_ARGV)
+            self.assertEqual(run.call_args_list[1].args[0], _EXPECTED_UNIFIED_ARGV)
+
     def test_darwin_never_reaches_the_linux_probe(self):
         for returncode, stdout in ((0, _SECURITY_STDOUT_HIT), (44, b"")):
             with self.subTest(returncode=returncode), _macos(), patch(
                 "process._linux_keyring_present", side_effect=AssertionError("Linux probe ran on darwin")
             ), patch("process.subprocess.run", return_value=_security_result(stdout, returncode=returncode)) as run:
                 self.assertIs(is_authenticated(), returncode == 0)
-                run.assert_called_once()
-                self.assertEqual(run.call_args.args[0], _EXPECTED_ARGV)
+                # Every spawn must be a `security` probe for a known account
+                # name (legacy or unified) — never secret-tool / an interpreter.
+                self.assertGreaterEqual(run.call_count, 1)
+                for call in run.call_args_list:
+                    self.assertIn(call.args[0], (_EXPECTED_ARGV, _EXPECTED_UNIFIED_ARGV))
 
     def test_probe_never_asks_for_the_secret(self):
         # -g prints the password to stderr and -w prints it alone to stdout;
